@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo.svg" alt="fal-blood" width="330">
+</picture>
+
 # fal-blood
 
 An unofficial [fal](https://fal.ai) SDK and command line, written in [Blood](https://blood-lang.org). Run image, video, audio and language models, stream their output, and see what it cost.
@@ -83,4 +88,4 @@ Nearly everything has been used against the live API: see [what has been tried l
 
 ## License
 
-[MIT](LICENSE). This project is not made by fal.
+[MIT](LICENSE). This project is not made by fal, and its logo is a play on theirs.
