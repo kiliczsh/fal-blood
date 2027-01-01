@@ -1,0 +1,21 @@
+namespace fal_cli
+
+fn inputs(prompt: Option<str>, input: Vec<str>, json: Option<str>) -> Inputs {
+    Inputs { prompt: prompt.clone(), input: input.clone(), file: [], json: json.clone() }
+}
+
+test "inputs become JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("in.json", std.bytes.of_str("{\"a\":1}"))?
+        let v = build_input(inputs(.Some("x=y"), ["n:=3", "url=https://x/?a=1", "on:=true"], .Some("@in.json")))?
+        assert v.encode() == r#"{"a":1,"prompt":"x=y","n":3,"url":"https://x/?a=1","on":true}"#
+        for bad in ["novalue", "=x", ":=1", "n:=oops", "a=2"] {
+            let r: Result<std.json.Value, fal.Error> = try build_input(inputs(.None, [bad.clone()], .Some("@in.json")))
+            assert r is .Err(_)
+        }
+        for bad in ["[1]", "{", "@nope.json"] {
+            let r: Result<std.json.Value, fal.Error> = try build_input(inputs(.None, [], .Some(bad.clone())))
+            assert r is .Err(_)
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace fal_cli
+
+/// What the page of `fal live` answers to one request.
+fn page(method: http.Method, path: str, headers: Vec<(str, str)>) -> (u16, str) needs { http.Client } fails { fal.Error } {
+    provide { LiveApp(fal.Client.new("the-key"), fal.Endpoint.parse("a/b")?, "{\"model\":\"a/b\"}", "s3cret", "127.0.0.1:9") } {
+        let lines = ""
+        for h in headers { lines.push("${h.0}: ${h.1}\r\n") }
+        let res = http.call(method, path, lines)
+        (res.status, if res.body is .Text(s) { s.clone() } else { "" })
+    }
+}
+
+const HOST: (str, str) = ("host", "127.0.0.1:9")
+const MARK: (str, str) = ("x-fal-live", "1")
+
+test "the page answers only this computer, and never shows the key" {
+    provide { http.Client.Stub(http.ClientStubConfig { routes: [route(.Post, "/tokens/", 200, "\"tok\"")] }) } {
+        let (ok, html) = page(.Get, "/s3cret/", [HOST])?
+        assert ok == 200 && html.contains("RTCPeerConnection") && !html.contains("the-key")
+        assert page(.Get, "/s3cret/config", [HOST])?.1 == "{\"model\":\"a/b\"}"
+        // A wrong folder, another name for this host, another site, and a form without the header.
+        assert page(.Get, "/", [HOST])?.0 == 404
+        assert page(.Get, "/wrong/", [HOST])?.0 == 404
+        assert page(.Get, "/s3cret/config", [("host", "evil.test:9")])?.0 == 404
+        assert page(.Post, "/s3cret/token", [HOST, MARK, ("origin", "http://evil.test")])?.0 == 403
+        assert page(.Post, "/s3cret/token", [HOST])?.0 == 403
+        assert http.ClientStubCtrl.request_count() == 0
+        let (status, token) = page(.Post, "/s3cret/token", [HOST, MARK, ("origin", "http://127.0.0.1:9")])?
+        assert status == 200 && token == r#"{"url":"wss://fal.run/a/b/realtime?fal_jwt_token=tok"}"#
+    }
+}
+
+test "the page counts only a price by the second" {
+    let e = fal.Endpoint.parse("a/b")?
+    let input = std.json.Value.parse("{}")?
+    let by = live_config(e, input, 5, .Some(fal.Price { endpoint: "a/b", amount: 0.02, unit: "seconds", currency: "USD" }))
+    assert by.contains("\"price\":0.02") && by.contains("\"max_seconds\":5")
+    assert live_config(e, input, 5, .Some(fal.Price { endpoint: "a/b", amount: 1.0, unit: "image", currency: "USD" })).contains("\"price\":null")
+}
+
+test "tags are sent, and deleting needs --yes" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["submit", "a/b", "-t", "team=design", "-t", "env=prod"], queue("{}"))
+        assert (r.requests[0].headers.get("x-fal-tags") ?? "") == "team=design,env=prod"
+        assert execute(["run", "a/b", "-t", "bad"], queue("{}")).code == EXIT_USAGE
+        let u = execute(["usage", "-t", "team=(untagged)"], [route(.Get, "/v1/models/usage", 200, r#"{"time_series":[{"bucket":"b","results":[{"endpoint_id":"a/b","unit":"image","quantity":1,"cost_total":1,"currency":"USD","tags":{"team":null}}]}],"has_more":false}"#)])
+        assert u.out == "a/b\t1.00 image\t1.00 USD\tteam=(untagged)\n"
+        let gone = [http.StubRoute.text(.Delete, http.StubMatch.Any, 200, r#"{"cdn_delete_results":[{"link":"u","exception":"busy"}]}"#)]
+        let no = execute(["delete", "r-1"], [x.clone() for x in gone])
+        assert no.code == EXIT_USAGE && no.requests.is_empty()
+        let yes = execute(["delete", "r-1", "--yes"], [x.clone() for x in gone])
+        assert yes.code == EXIT_FAILED && yes.err.contains("still there: busy")
+    }
+}

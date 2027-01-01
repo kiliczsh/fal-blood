@@ -1,0 +1,89 @@
+namespace fal_cli
+
+fn write(text: str) needs { std.sys.Stdio } fails { fal.Error } {
+    std.sys.Stdio.write_out(text) catch { _ => fail fal.Error.Invalid { message: "cannot write the output" } }
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { fal.Error } { write("$line\n")? }
+
+/// Tells the user something that is not the result.
+fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn show_json(v: std.json.Value) needs { std.sys.Stdio } fails { fal.Error } { say(std.json.encode_pretty(v))? }
+
+/// Prints the output of a model: the addresses of its files, or everything when it made none.
+/// With a folder, it saves the files and prints their paths.
+fn show_output(c: fal.Client, output: std.json.Value, json: bool, dir: Option<str>) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let files = fal.files_of(output)
+    let paths: Vec<str> = []
+    if dir is .Some(d) {
+        for f in files {
+            let path = save_file(c, f, d) catch {
+                e => {
+                    // The output was paid for, so what is left of it is shown.
+                    for p in paths { say(p)? }
+                    show_json(output)?
+                    note("fal: 'fal result' with the same -o downloads the rest, without running the model again")
+                    fail e
+                },
+            }
+            paths.push(path)
+        }
+        if files.is_empty() { note("fal: the output has no files to save") }
+    }
+    if json || files.is_empty() {
+        show_json(output)?
+        for p in paths { note("saved $p") }
+        return EXIT_OK
+    }
+    if dir is .Some(_) {
+        for p in paths { say(p)? }
+        return EXIT_OK
+    }
+    for f in files {
+        if f.url.starts_with("data:") {
+            note("fal: ${f.at} came as data, not as an address; use --json to see it or -o DIR to save it")
+        } else {
+            say(f.url)?
+        }
+    }
+    EXIT_OK
+}
+
+/// Saves a file. One that not everyone may open is opened with a signed address.
+fn save_file(c: fal.Client, f: fal.File, dir: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { fal.Error } {
+    let first: Result<str, fal.Error> = try fal.download(f, dir)
+    match move first {
+        .Ok(path) => path,
+        .Err(e) => {
+            let hidden = match e {
+                .Api { status, .. } => status == 401 || status == 403 || status == 404,
+                _ => false,
+            }
+            if !hidden || !is_on_fal(f.url) { fail e }
+            let signed: Result<str, fal.Error> = try c.sign_file(f.url, 600)
+            // The first failure says more than that it could not be signed either.
+            let .Ok(url) = signed else { fail e }
+            fal.download(fal.File { url, ..f.clone() }, dir)?
+        },
+    }
+}
+
+/// Whether an address is on fal's file servers, such as `https://v3b.fal.media/files/...`.
+fn is_on_fal(url: str) -> bool {
+    let parts = url.split("/")
+    parts.len() > 3 && parts[0] == "https:" && parts[2].ends_with(".fal.media")
+}
+
+/// Two decimals, or more for an amount under a cent so that it does not read as nothing.
+fn amount(x: f64, currency: str) -> str {
+    "${std.text.fmt_f64_fixed(x, if x > 0.0 && x < 0.01 { 6 } else { 2 })} $currency"
+}
+
+/// The last four characters of a key, enough to recognize it, or none of a short one.
+fn masked(key: str) -> str {
+    if key.len() < 12 { return "****" }
+    "****${key[key.floor_char_boundary(key.len() - 4)..]}"
+}

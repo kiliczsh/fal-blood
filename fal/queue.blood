@@ -1,0 +1,183 @@
+namespace fal
+
+/// Names a request in the queue. Keep both parts to come back to it later.
+@derive(std.Eq)
+pub struct Request { pub endpoint: Endpoint, pub id: str }
+
+pub fn Request.new(endpoint: Endpoint, id: str) -> Request fails { Error } {
+    if !is_request_id(id) { fail invalid("'$id' is not a request id") }
+    Request { endpoint: endpoint.clone(), id: id.clone() }
+}
+
+@derive(Copy, std.Eq)
+pub enum State { Queued, Running, Done }
+
+pub struct LogLine { pub message: str, pub level: str, pub timestamp: str }
+
+pub struct Status {
+    pub state: State,
+    /// How many requests are ahead, while this one is queued.
+    pub queue_position: Option<u64>,
+    /// Only filled when logs were asked for, and then with every line so far.
+    pub logs: Vec<LogLine>,
+    /// How long the model ran, once it is done.
+    pub inference_s: Option<f64>,
+    /// Why a request that is done has no result. It is also done when it was cancelled.
+    pub error: Option<str>,
+    pub error_kind: str,
+    /// The whole answer as fal sent it.
+    pub raw: std.json.Value,
+}
+
+pub fn Status.is_done(s: Status) -> bool { s.state == .Done }
+
+/// Whether the request ended with a result.
+pub fn Status.succeeded(s: Status) -> bool { s.state == .Done && s.error is .None }
+
+pub fn Status.describe(s: Status) -> str {
+    match s.state {
+        .Queued => if s.queue_position is .Some(n) { "queued, $n ahead" } else { "queued" },
+        .Running => "running",
+        .Done => if s.error is .None { "done" } else { "failed" },
+    }
+}
+
+priv fn read_status(v: std.json.Value) -> Status fails { Error } {
+    let state = match text(v, "status") {
+        "IN_QUEUE" => State.Queued,
+        "IN_PROGRESS" => State.Running,
+        "COMPLETED" => State.Done,
+        other => fail Error.Decode { status: 200, message: "unknown request status '$other'" },
+    }
+    let logs: Vec<LogLine> = []
+    for l in members(v, "logs") {
+        logs.push(LogLine {
+            message: text(l, "message"),
+            level: text(member(l, "labels"), "level"),
+            timestamp: text(l, "timestamp"),
+        })
+    }
+    Status {
+        state,
+        queue_position: opt_u64(v, "queue_position"),
+        logs,
+        inference_s: opt_f64(member(v, "metrics"), "inference_time"),
+        error: opt_text(v, "error"),
+        error_kind: text(v, "error_type"),
+        raw: v.clone(),
+    }
+}
+
+/// Puts a request in the queue and returns at once. This spends money.
+///
+/// After [[fal.Error.Transport]] the request may be in the queue all the same, so the SDK never
+/// repeats it.
+pub fn Client.submit(c: Client, endpoint: Endpoint, input: std.json.Value, options: SubmitOptions) -> Request
+    needs { http.Client } fails { Error } {
+    let url = "${c.hosts.queue}/${endpoint.to_text()}"
+    if options.webhook is .Some(hook) { url = with_param(url, "fal_webhook", hook) }
+    if options.max_queue_length is .Some(n) { url = with_param(url, "fal_max_queue_length", "$n") }
+    let req = with_call_options(model_request(url, input)?, options.call)?
+    if options.priority == .Low { req = with_header(move req, "x-fal-queue-priority", "low")? }
+    if !options.retry { req = with_header(move req, "x-fal-no-retry", "1")? }
+    let res = send(c, move req)?
+    let id = text(res, "request_id")
+    if !is_request_id(id) { fail Error.Decode { status: 200, message: "the queue returned no request id" } }
+    Request { endpoint: endpoint.clone(), id }
+}
+
+priv fn request_url(c: Client, r: Request) -> str { "${c.hosts.queue}/${r.endpoint.app()}/requests/${r.id}" }
+
+/// Reads where a request is now.
+pub fn Client.status(c: Client, r: Request, logs: bool) -> Status
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = "${request_url(c, r)}/status"
+    if logs { url = with_param(url, "logs", "1") }
+    read_status(read(c, http.ClientRequest.get(url))?)?
+}
+
+/// Reads the output of a request that is done. Fails with [[fal.Error.Api]] when the model failed,
+/// the request was cancelled or is not done, or the result has expired. fal keeps a result for an
+/// hour, and one of 10 KB or more for six minutes, unless the account stores payloads.
+pub fn Client.result(c: Client, r: Request) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let req = http.ClientRequest.get(request_url(c, r)).with_max_response_bytes(MAX_ANSWER_BYTES)
+        .with_timeout(http.ClientTimeout { total_ms: 600_000 })
+    // A failed model answers with HTTP 500 or 504 here each time, so only a lost connection is
+    // worth another try.
+    let outcome: Result<std.json.Value, Error> = try send(c, req.clone())
+    match move outcome {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !(e is .Transport { .. }) { fail e }
+            std.sys.Clock.sleep(std.time.seconds(1))
+            send(c, move req)?
+        },
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Cancelled {
+    /// The request left the queue before it ran.
+    Removed,
+    /// The request is running, and its runner was asked to stop. The model decides whether it does.
+    Requested,
+    /// It was too late.
+    AlreadyDone,
+}
+
+pub fn Client.cancel(c: Client, r: Request) -> Cancelled needs { http.Client } fails { Error } {
+    let req = authorize(c, http.ClientRequest.put("${request_url(c, r)}/cancel"))?
+    let res = http.Client.execute(req) catch { e => fail transport(e) }
+    // "Already completed" comes as HTTP 400, so the body decides.
+    match text(std.json.Value.parse_bytes(res.body) ?? std.json.Value.Null, "status") {
+        "OK" => .Removed,
+        "CANCELLATION_REQUESTED" => .Requested,
+        "ALREADY_COMPLETED" => .AlreadyDone,
+        "NOT_FOUND" => fail invalid("there is no request ${r.id} of ${r.endpoint.app()}"),
+        _ => fail refusal(res.status, res.headers, res.body),
+    }
+}
+
+@derive(Copy)
+pub struct WaitOptions {
+    pub timeout_s: u64 = 600,
+    pub interval_ms: u64 = 1000,
+    /// Ask for the model's log lines. fal shows them only to the owner of the model.
+    pub logs: bool = false,
+}
+
+/// Longer waits are cut to 30 days, so the limit fits the clock.
+const MAX_WAIT_S: u64 = 2_592_000
+
+/// Polls until the request is done, also when it failed, and hands each answer to `on_status`.
+/// Fails with [[fal.Error.WaitTimeout]] when `timeout_s` passes first, and the request goes on.
+pub fn Client.wait(c: Client, r: Request, options: WaitOptions, on_status: |Status| -> () fails E) -> Status
+    needs { http.Client, std.sys.Clock } fails { Error, E } {
+    let start = std.sys.Clock.now()
+    let limit = std.num.min(options.timeout_s, MAX_WAIT_S) * 1_000_000_000
+    loop {
+        let s = c.status(r, options.logs)?
+        on_status(s)?
+        if s.is_done() { return s }
+        if std.sys.Clock.now() - start >= limit {
+            fail Error.WaitTimeout { request: r.id.clone(), status: s.describe() }
+        }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(options.interval_ms, 3_600_000).to_i64()))
+    }
+}
+
+/// Runs a model through the queue and returns its output: submit, wait and result in one call.
+/// This spends money. To keep the request id or to see
+/// progress, make the three calls yourself.
+pub fn Client.subscribe(
+    c: Client,
+    endpoint: Endpoint,
+    input: std.json.Value,
+    options: SubmitOptions,
+    wait: WaitOptions,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Error } {
+    let r = c.submit(endpoint, input, options)?
+    let _ = c.wait(r, wait) { _s => () }?
+    c.result(r)?
+}

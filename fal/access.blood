@@ -1,0 +1,92 @@
+namespace fal
+
+@derive(Copy, std.Eq)
+pub enum Access {
+    Allow,
+    /// Refuse, and say so.
+    Forbid,
+    /// Act as if there were no such file.
+    Hide,
+}
+
+pub fn Access.to_text(a: Access) -> str {
+    match a {
+        .Allow => "allow",
+        .Forbid => "forbid",
+        .Hide => "hide",
+    }
+}
+
+/// What one fal user may do with a file, by nickname or user id.
+pub struct AccessRule { pub user: str, pub access: Access }
+
+/// Who may open a file. fal lets everyone who has the address open a new file, unless the account
+/// has another setting.
+pub struct FileAccess {
+    /// For everyone without a rule.
+    pub default: Access,
+    pub rules: Vec<AccessRule> = [],
+}
+
+priv fn read_access(s: str) -> Access fails { Error } {
+    match s {
+        "allow" => .Allow,
+        "forbid" => .Forbid,
+        "hide" => .Hide,
+        _ => fail Error.Decode { status: 200, message: "unknown file access '$s'" },
+    }
+}
+
+priv fn read_file_access(v: std.json.Value) -> FileAccess fails { Error } {
+    let rules: Vec<AccessRule> = []
+    for r in members(v, "rules") { rules.push(AccessRule { user: text(r, "user"), access: read_access(text(r, "decision"))? }) }
+    FileAccess { default: read_access(text(v, "default"))?, rules }
+}
+
+priv fn file_access_json(a: FileAccess) -> std.json.Value {
+    let rules: Vec<std.json.Value> = []
+    for r in a.rules {
+        let rule = std.json.object()
+        put_text(mut rule, "user", r.user)
+        put_text(mut rule, "decision", r.access.to_text())
+        rules.push(std.json.ObjectBuilder.finish(move rule))
+    }
+    let out = std.json.object()
+    put_text(mut out, "default", a.default.to_text())
+    out.push("rules", json_list(rules))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn stored_file_url(c: Client, path: str, file: str) -> str fails { Error } {
+    if !file.starts_with("https://") || file.contains("?") || file.contains("#") {
+        fail invalid("'$file' is not the plain https address of a file on fal")
+    }
+    with_param("${c.hosts.platform}/storage/files/$path", "url", file)
+}
+
+/// Reads who may open a file on fal.
+pub fn Client.file_access(c: Client, file: str) -> FileAccess needs { http.Client, std.sys.Clock } fails { Error } {
+    read_file_access(read(c, http.ClientRequest.get(stored_file_url(c, "acl", file)?))?)?
+}
+
+/// Replaces who may open a file on fal. Returns what fal made of it: rules for users it does not
+/// know are gone, so compare.
+pub fn Client.set_file_access(c: Client, file: str, access: FileAccess) -> FileAccess
+    needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.put(stored_file_url(c, "acl", file)?).with_json_body(file_access_json(access).encode())
+    read_file_access(send(c, move req)?)?
+}
+
+/// fal signs for up to seven days.
+pub const MAX_SIGNED_S: u64 = 604_800
+
+/// Makes an address that opens a file for `seconds`, whoever may open it otherwise. Anyone who
+/// gets the address can use it, and it cannot be taken back.
+pub fn Client.sign_file(c: Client, file: str, seconds: u64) -> str needs { http.Client } fails { Error } {
+    if seconds == 0 || seconds > MAX_SIGNED_S { fail invalid("a signed address lasts between a second and seven days") }
+    let req = http.ClientRequest.post(stored_file_url(c, "sign", file)?)
+        .with_json_body("{\"expiration_seconds\":$seconds}")
+    let url = text(send(c, move req)?, "signed_url")
+    if url.is_empty() { fail Error.Decode { status: 200, message: "fal returned no signed address" } }
+    url
+}

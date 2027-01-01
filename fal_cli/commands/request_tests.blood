@@ -1,0 +1,33 @@
+namespace fal_cli
+
+test "status, result and cancel find a request by model and id" {
+    provide { std.sys.Tty.Live } {
+        let s = execute(["status", "a/b/path", "r-1"], queue(ONE_IMAGE))
+        assert s.code == EXIT_OK && s.out == "done\n" && s.err.contains("1.25 seconds")
+        let w = execute(["status", "a/b", "r-1", "-w"], queue(ONE_IMAGE))
+        assert w.code == EXIT_OK && w.out == "done\n"
+        let r = execute(["result", "a/b", "r-1"], queue(ONE_IMAGE))
+        assert r.code == EXIT_OK && r.out == "https://x.test/f/a.png\n"
+        let c = execute(["cancel", "a/b", "r-1"], [route(.Put, "/a/b/requests/r-1/cancel", 400, r#"{"status":"ALREADY_COMPLETED"}"#)])
+        assert c.code == EXIT_FAILED && c.err.contains("already done")
+        assert execute(["status", "a/b", "../x"], []).code == EXIT_USAGE
+    }
+}
+
+test "a failed request exits with a failure" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["status", "a/b", "r-1"], [
+            route(.Get, "/a/b/requests/r-1/status", 200, r#"{"status":"COMPLETED","request_id":"r-1","error":"boom","error_type":"runner_server_error"}"#),
+        ])
+        assert r.code == EXIT_FAILED && r.out == "failed\n" && r.err.contains("boom (runner_server_error)")
+    }
+}
+
+test "status without a request shows the account" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["status"], [route(.Get, "/v1/account/billing", 200, r#"{"username":"me"}"#)])
+        assert r.code == EXIT_OK && r.out.contains("account  me\n")
+        let half = execute(["status", "a/b"], [])
+        assert half.code == EXIT_USAGE && half.err.contains("fal requests a/b")
+    }
+}

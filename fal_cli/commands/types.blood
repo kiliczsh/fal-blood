@@ -1,0 +1,46 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct TypesArgs {
+    /// The models, such as fal-ai/flux/schnell
+    @cli.Command(positional: true)
+    models: Vec<str>
+    /// The namespace of the code
+    @cli.Command(long: "namespace", value_name: "NAME")
+    namespace_: str = "models"
+    /// Write the code to this file, replacing what an earlier run wrote
+    @cli.Command(short: "o", value_name: "FILE")
+    output: Option<str>
+}
+
+const TYPES_MARK: str = "// Written by `fal types`."
+
+fn types(a: TypesArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if a.models.is_empty() { fail bad_input("name at least one model") }
+    for part in a.namespace_.split(".") {
+        if part.is_empty() || field_ident(part) != part { fail bad_input("'${a.namespace_}' is not a namespace") }
+    }
+    let endpoints = [fal.Endpoint.parse(m)? for m in a.models]
+    if a.output is .Some(path) {
+        if std.sys.Fs.exists(path) ?? false {
+            let old = std.sys.Fs.read_text(path) catch { _ => fail bad_input("cannot read $path") }
+            if !old.starts_with(TYPES_MARK) { fail bad_input("$path was not written by 'fal types', so it stays as it is") }
+        }
+    }
+    let c = fal.Client.anonymous()
+    let schemas: Vec<fal.Schema> = []
+    for e in endpoints {
+        let s = c.schema(e)?
+        if s.input.is_empty() && s.output.is_empty() { fail bad_input("fal describes no input or output for ${e.to_text()}") }
+        schemas.push(s)
+    }
+    let code = types_code(schemas, a.namespace_)
+    let .Some(path) = a.output else {
+        write(code)?
+        return EXIT_OK
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(code)) catch { _ => fail bad_input("cannot write $path") }
+    note("wrote $path")
+    EXIT_OK
+}

@@ -1,0 +1,41 @@
+namespace fal
+
+/// The address of a model, such as `fal-ai/flux/schnell`: an owner, an app and often a path.
+@derive(std.Eq)
+pub struct Endpoint { priv parts: Vec<str> }
+
+priv fn is_slug(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Endpoint.parse(s: str) -> Endpoint fails { Error } {
+    let parts = s.split("/")
+    for p in parts {
+        if !is_slug(p) { fail not_an_endpoint(s) }
+    }
+    let e = Endpoint { parts }
+    if e.parts.len() < app_len(e) { fail not_an_endpoint(s) }
+    e
+}
+
+priv fn not_an_endpoint(s: str) -> Error {
+    invalid("'$s' is not a model; write it as owner/app or owner/app/path, such as fal-ai/flux/schnell")
+}
+
+pub fn Endpoint.to_text(e: Endpoint) -> str { std.text.join(e.parts, "/") }
+
+/// Workflows and ComfyUI apps have a namespace in front of their owner.
+priv fn app_len(e: Endpoint) -> u64 {
+    if e.parts[0] == "workflows" || e.parts[0] == "comfy" { 3 } else { 2 }
+}
+
+/// The app without its path. The queue keeps a request under its app, whatever path took it.
+pub fn Endpoint.app(e: Endpoint) -> str { std.text.join(e.parts.slice(0, app_len(e)), "/") }
+
+priv fn is_request_id(s: str) -> bool { is_slug(s) }

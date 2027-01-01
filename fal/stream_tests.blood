@@ -1,0 +1,43 @@
+namespace fal
+
+test "a stream hands over each event" {
+    provide { http.Client.Stub(sse(.Post, "/fal-ai/flux/schnell/stream", "data: {\"progress\":0.5}\n\n: keep-alive\n\ndata: {\"images\":[]}\n\n")) } {
+        let seen = ""
+        Client.new("k").stream(schnell()?, hi(), CallOptions {}) { e => seen.push("${e.encode()};") }?
+        assert seen == r#"{"progress":0.5};{"images":[]};"#
+        assert (http.ClientStubCtrl.requests()[0].headers.get("accept") ?? "") == "text/event-stream"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "an error event, a refusal and an answer without a stream" {
+    provide { http.Client.Stub(sse(.Post, "/fal-ai/flux/schnell/stream", "event: error\ndata: {\"detail\":\"boom\"}\n\n")) } {
+        let r: Result<(), Error> = try Client.new("k").stream(schnell()?, hi(), CallOptions {}) { _e => () }
+        if r is .Err(e) { assert e.describe().contains("boom") } else { assert false }
+    }
+    provide { http.Client.Stub(api([reply(.Post, "/fal-ai/flux/schnell/stream", 404, r#"{"detail":"Path /stream not found"}"#)])) } {
+        let r: Result<(), Error> = try Client.new("k").stream(schnell()?, hi(), CallOptions {}) { _e => () }
+        if r is .Err(e) { assert e.describe().contains("Path /stream not found") } else { assert false }
+    }
+    provide { http.Client.Stub(api([reply(.Post, "/fal-ai/flux/schnell/stream", 200, r#"{"a":1}"#)])) } {
+        let seen = ""
+        Client.new("k").stream(schnell()?, hi(), CallOptions {}) { e => seen.push(e.encode()) }?
+        assert seen == r#"{"a":1}"#
+    }
+}
+
+test "watch stops at the end of the request" {
+    provide { http.Client.Stub(sse(.Get, "$FLUX/status/stream", "data: {\"status\":\"IN_PROGRESS\",\"request_id\":\"r-1\"}\n\ndata: {\"status\":\"COMPLETED\",\"request_id\":\"r-1\"}\n\ndata: oops\n\n")) } {
+        let seen: u64 = 0
+        let last = Client.new("k").watch(request()?, false) { _s => seen = seen + 1 }?
+        assert seen == 2
+        if last is .Some(s) { assert s.succeeded() } else { assert false }
+    }
+}
+
+test "run answers directly" {
+    provide { http.Client.Stub(api([reply(.Post, "/fal-ai/flux/schnell", 200, r#"{"seed":1}"#)])) } {
+        assert Client.new("k").run(schnell()?, hi(), CallOptions {})?.encode() == r#"{"seed":1}"#
+        assert http.ClientStubCtrl.requests()[0].url == "https://fal.run/fal-ai/flux/schnell"
+    }
+}

@@ -1,0 +1,171 @@
+namespace fal_cli
+
+fn bad_input(message: str) -> fal.Error { fal.Error.Invalid { message: message.clone() } }
+
+/// The inputs of a model as `run`, `submit` and `estimate` take them.
+struct Inputs { prompt: Option<str>, input: Vec<str>, file: Vec<str>, json: Option<str> }
+
+/// Splits `KEY=VALUE`.
+fn split_pair(item: str, form: str) -> (str, str) fails { fal.Error } {
+    let at = item.find("=") catch { _ => fail bad_input("'$item' is not an input; write $form") }
+    if at == 0 { fail bad_input("'$item' has no input name; write $form") }
+    (item[..at].clone(), item[at + 1..].clone())
+}
+
+fn read_all_input() -> str needs { std.sys.Stdio } fails { fal.Error } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut out) catch { _ => fail bad_input("cannot read standard input") }
+        if n == 0 { break }
+    }
+    out.to_str() catch { _ => fail bad_input("standard input is not text") }
+}
+
+/// Reads the whole input of a model: JSON, `@FILE` with JSON in it, or `-` for standard input.
+fn whole_input(source: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let text = source.clone()
+    if source == "-" { text = read_all_input()? }
+    if source.starts_with("@") {
+        let path = source[1..].clone()
+        text = std.sys.Fs.read_text(path) catch { _ => fail bad_input("cannot read $path") }
+    }
+    let v = std.json.Value.parse(text) catch { _ => fail bad_input("--input-json is not JSON") }
+    if !v.is_object() { fail bad_input("--input-json must be a JSON object") }
+    v
+}
+
+/// Builds the input of a model from everything but its local files. Nothing may be given twice.
+/// A name can be a path: see [[fal.put_path]].
+fn build_input(a: Inputs) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let out = std.json.ObjectBuilder.finish(std.json.object())
+    if a.json is .Some(source) { out = whole_input(source)? }
+    if a.prompt is .Some(p) { out = fal.put_path(out, "prompt", fal.json_text(p))? }
+    for item in a.input {
+        let (key, value) = split_pair(item, "KEY=TEXT or KEY:=JSON")?
+        if key.ends_with(":") {
+            let name = key[..key.len() - 1].clone()
+            if name.is_empty() { fail bad_input("'$item' has no input name; write KEY=TEXT or KEY:=JSON") }
+            let parsed = std.json.Value.parse(value) catch {
+                _ => fail bad_input("the value of $name is not JSON; for text, write $name=TEXT")
+            }
+            out = fal.put_path(out, name, parsed)?
+        } else {
+            out = fal.put_path(out, key, fal.json_text(value))?
+        }
+    }
+    for g in group_files(a.file)? {
+        // Fails when something else has the same name.
+        let _ = fal.put_path(out, g.name, fal.json_text(""))?
+        for path in g.paths {
+            let there = std.sys.Fs.exists(path) ?? false
+            if !there { fail bad_input("there is no file $path") }
+        }
+    }
+    out
+}
+
+/// The local files for one input.
+struct Files { name: str, paths: Vec<str> }
+
+fn group_files(specs: Vec<str>) -> Vec<Files> fails { fal.Error } {
+    let out: Vec<Files> = []
+    for spec in specs {
+        let (name, path) = split_pair(spec, "KEY=PATH")?
+        let at: u64 = 0
+        while at < out.len() && out[at].name != name { at = at + 1 }
+        if at == out.len() { out.push(Files { name, paths: [] }) }
+        out[at].paths.push(path)
+    }
+    out
+}
+
+/// Reads the schema of a model, or says why there is none. Private models have no public schema.
+fn schema_if_possible(endpoint: fal.Endpoint) -> Option<fal.Schema>
+    needs { http.Client, std.sys.Stdio } {
+    let got: Result<fal.Schema, fal.Error> = try fal.Client.anonymous().schema_once(endpoint)
+    match move got {
+        .Ok(s) => .Some(s),
+        .Err(e) => {
+            note("the input was not checked: ${e.describe()}")
+            .None
+        },
+    }
+}
+
+/// Fails with everything that the schema rules out.
+fn check_input(schema: fal.Schema, input: std.json.Value) fails { fal.Error } {
+    let found = schema.check(input)
+    if found.is_empty() { return }
+    let lines = ["  ${p.at} ${p.message}" for p in found]
+    fail bad_input("${schema.endpoint} does not take this input; nothing was sent\n${std.text.join(lines, "\n")}\nsee 'fal model ${schema.endpoint}', or send it anyway with --no-check")
+}
+
+/// Checks the input of a model, then uploads its local files and puts their addresses in it.
+/// Nothing is uploaded when the check fails.
+fn prepare(c: fal.Client, endpoint: fal.Endpoint, input: std.json.Value, specs: Vec<str>, check: bool) -> std.json.Value
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if specs.is_empty() && !check { return input.clone() }
+    let schema = schema_if_possible(endpoint)
+    let groups = group_files(specs)?
+    // Whether each input takes a list. Without a schema, several files are one.
+    let lists = [takes_list(schema, g) for g in groups]
+    for i in 0..groups.len() {
+        if groups[i].paths.len() > 1 && !lists[i] { fail bad_input("${groups[i].name} takes one file") }
+    }
+    if check {
+        if schema is .Some(s) {
+            let filled = input.clone()
+            for i in 0..groups.len() {
+                let urls = [fal.json_text("https://v3.fal.media/files/${i}") for _ in groups[i].paths]
+                filled = fal.put_path(filled, groups[i].name, if lists[i] { fal.json_list(urls) } else { urls[0].clone() })?
+            }
+            check_input(s, filled)?
+        }
+    }
+    let out = input.clone()
+    for i in 0..groups.len() {
+        let urls: Vec<std.json.Value> = []
+        for p in groups[i].paths { urls.push(fal.json_text(upload_file(c, p, fal.UploadOptions {})?)) }
+        out = fal.put_path(out, groups[i].name, if lists[i] { fal.json_list(urls) } else { urls[0].clone() })?
+    }
+    out
+}
+
+fn takes_list(schema: Option<fal.Schema>, files: Files) -> bool {
+    if schema is .Some(s) { if s.input_field(files.name) is .Some(f) { return f.is_list() } }
+    files.paths.len() > 1
+}
+
+fn upload_file(c: fal.Client, path: str, options: fal.UploadOptions) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    note("uploading $path")
+    c.upload(path, options) { sent, total =>
+        if sent < total { note("uploaded ${sent * 100 / total}%") }
+    }?
+}
+
+/// Reads a time: a date, a time as RFC 3339 writes it, or how long ago, such as `7d` or `12h`.
+fn time_arg(name: str, value: Option<str>) -> Option<str> needs { std.sys.Clock } fails { fal.Error } {
+    let .Some(s) = value else { return .None }
+    let hours: i64 = if s.ends_with("d") { 24 } else if s.ends_with("h") { 1 } else { 0 }
+    if hours > 0 {
+        let n = std.num.parse_i64(s[..s.len() - 1]) ?? 0
+        if n < 1 || n > 9_999 { fail bad_input("$name cannot be '$s'; write a date, a time, or how long ago, such as 7d or 12h") }
+        let t = std.time.add(std.sys.Clock.wall(), std.time.seconds(-n * hours * 3_600)) catch {
+            _ => fail bad_input("$name is too long ago")
+        }
+        return .Some(std.time.format_rfc3339(t))
+    }
+    let full = if s.len() == 10 { "${s}T00:00:00Z" } else { s.clone() }
+    let _ = std.time.parse_rfc3339(full) catch {
+        _ => fail bad_input("$name cannot be '$s'; write a date, a time, or how long ago, such as 7d or 12h")
+    }
+    .Some(s.clone())
+}
+
+fn opt_endpoint(model: Option<str>) -> Option<fal.Endpoint> fails { fal.Error } {
+    match model {
+        .Some(m) => .Some(fal.Endpoint.parse(m)?),
+        .None => .None,
+    }
+}

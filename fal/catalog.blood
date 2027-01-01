@@ -1,0 +1,349 @@
+namespace fal
+
+/// A model as the search lists it.
+pub struct Model {
+    /// The address that [[fal.Endpoint.parse]] reads.
+    pub id: str,
+    pub title: str,
+    pub category: str,
+    pub description: str,
+    /// `active` or `deprecated`.
+    pub status: str,
+    /// The whole entry as fal sent it.
+    pub raw: std.json.Value,
+}
+
+pub struct ModelQuery {
+    pub search: str = "",
+    /// Such as `text-to-image`.
+    pub category: str = "",
+    pub include_deprecated: bool = false,
+    pub newest_first: bool = false,
+    pub limit: u64 = 20,
+    /// The `next` of the page before.
+    pub cursor: Option<str> = .None,
+}
+
+pub struct ModelPage { pub models: Vec<Model>, pub next: Option<str> }
+
+/// Searches the model catalog. Needs no key, but fal allows more calls with one.
+pub fn Client.models(c: Client, q: ModelQuery) -> ModelPage needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/models", "limit", "${q.limit}")
+    if !q.search.is_empty() { url = with_param(url, "q", q.search) }
+    if !q.category.is_empty() { url = with_param(url, "category", q.category) }
+    if !q.include_deprecated { url = with_param(url, "status", "active") }
+    if q.newest_first { url = with_param(url, "sort", "recent") }
+    if q.cursor is .Some(at) { url = with_param(url, "cursor", at) }
+    let res = read(c, http.ClientRequest.get(url))?
+    let models: Vec<Model> = []
+    for m in members(res, "models") {
+        let meta = member(m, "metadata")
+        models.push(Model {
+            id: text(m, "endpoint_id"),
+            title: text(meta, "display_name"),
+            category: text(meta, "category"),
+            description: text(meta, "description"),
+            status: text(meta, "status"),
+            raw: m.clone(),
+        })
+    }
+    ModelPage { models, next: if truthy(res, "has_more") { opt_text(res, "next_cursor") } else { .None } }
+}
+
+/// One field of a model's input or output.
+pub struct Field {
+    pub name: str,
+    /// Such as `string`, `integer`, `list of string`, `object`, or `object or string`.
+    pub kind: str,
+    pub description: str,
+    pub required: bool,
+    /// The value used without one, as JSON.
+    pub default_value: Option<str>,
+    /// The accepted values, if only some are.
+    pub options: Vec<str>,
+    pub minimum: Option<str>,
+    pub maximum: Option<str>,
+    /// The fields of an object, or of the objects in a list.
+    pub fields: Vec<Field>,
+}
+
+/// Whether the field takes a list.
+pub fn Field.is_list(f: Field) -> bool { f.kind.starts_with("list") }
+
+pub struct Schema {
+    pub endpoint: str,
+    pub category: str,
+    pub about: str,
+    pub input: Vec<Field>,
+    pub output: Vec<Field>,
+    /// Whether the model runs in the queue. A realtime model does not: see [[fal.Client.realtime]].
+    pub queued: bool,
+    /// The OpenAPI document.
+    pub raw: std.json.Value,
+}
+
+/// Finds an input by a path such as `elements.0.image_url`, where numbers pick items of lists.
+pub fn Schema.input_field(s: Schema, path: str) -> Option<Field> {
+    let fields = s.input.clone()
+    let found: Option<Field> = .None
+    for part in path.split(".") {
+        if index_of(part) is .Some(_) && found is .Some(_) { continue }
+        let next: Option<Field> = .None
+        for f in fields { if f.name == part { next = .Some(f.clone()) } }
+        let .Some(f) = next else { return .None }
+        fields = f.fields.clone()
+        found = .Some(f)
+    }
+    found
+}
+
+/// How deep objects in objects are described. Some schemas contain themselves.
+const MAX_SCHEMA_DEPTH: u64 = 3
+
+/// Follows a `$ref` to the schema it names.
+priv fn resolve(doc: std.json.Value, v: std.json.Value) -> std.json.Value {
+    let ref = text(v, "$$ref")
+    if ref.is_empty() { return v.clone() }
+    let parts = ref.split("/")
+    member(member(member(doc, "components"), "schemas"), parts[parts.len() - 1])
+}
+
+/// The ways a value can look, without `null`.
+priv fn variants(doc: std.json.Value, v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for x in members(v, key) {
+            let r = resolve(doc, x)
+            if text(r, "type") != "null" { out.push(r) }
+        }
+    }
+    if out.len() == 0 { out.push(resolve(doc, v)) }
+    out
+}
+
+priv fn kind_of(doc: std.json.Value, v: std.json.Value) -> str {
+    let kind = text(v, "type")
+    if kind == "array" {
+        let inner: Vec<str> = []
+        for x in variants(doc, member(v, "items")) {
+            let k = text(x, "type")
+            if !k.is_empty() && !inner.contains(k) { inner.push(k) }
+        }
+        return if inner.is_empty() { "list" } else { "list of ${std.text.join(inner, " or ")}" }
+    }
+    if kind.is_empty() { if v.get_view("properties") is .Some(_) { "object" } else { "any" } } else { kind }
+}
+
+priv fn read_field(doc: std.json.Value, name: str, v: std.json.Value, required: bool, depth: u64) -> Field {
+    let kinds: Vec<str> = []
+    let options: Vec<str> = []
+    let fields: Vec<Field> = []
+    let minimum = opt_text(v, "minimum")
+    let maximum = opt_text(v, "maximum")
+    for x in variants(doc, v) {
+        let kind = kind_of(doc, x)
+        if !kinds.contains(kind) { kinds.push(kind.clone()) }
+        for o in texts(x, "enum") { options.push(o.clone()) }
+        if opt_text(x, "const") is .Some(only) { options.push(only) }
+        if minimum is .None { minimum = opt_text(x, "minimum") }
+        if maximum is .None { maximum = opt_text(x, "maximum") }
+        if depth < MAX_SCHEMA_DEPTH && fields.is_empty() {
+            let inner: Vec<std.json.Value> = []
+            if kind.starts_with("list") { inner = variants(doc, member(x, "items")) } else { inner.push(x.clone()) }
+            for o in inner { if fields.is_empty() { fields = read_fields(doc, o, depth + 1) } }
+        }
+    }
+    Field {
+        name: name.clone(),
+        kind: std.text.join(kinds, " or "),
+        description: std.text.join([w.clone() for w in text(v, "description").replace("\n", " ").split(" ") if !w.is_empty()], " "),
+        required,
+        default_value: match v.get_view("default") {
+            .Some(d) => if d.is_null() { .None } else { .Some(d.encode()) },
+            .None => .None,
+        },
+        options,
+        minimum,
+        maximum,
+        fields,
+    }
+}
+
+/// Reads the fields of an object in the order fal shows them, the required ones first.
+priv fn read_fields(doc: std.json.Value, schema: std.json.Value, depth: u64) -> Vec<Field> {
+    let properties = member(schema, "properties")
+    let names = texts(schema, "x-fal-order-properties")
+    if properties is .Object { keys, .. } {
+        for i in 0..keys.len() { if !names.contains(keys[i]) { names.push(keys[i].clone()) } }
+    }
+    let required = texts(schema, "required")
+    let out: Vec<Field> = []
+    for wanted in [true, false] {
+        for n in names {
+            if required.contains(n) != wanted { continue }
+            if properties.get_view(n) is .Some(p) { out.push(read_field(doc, n, p, wanted, depth)) }
+        }
+    }
+    out
+}
+
+priv fn json_schema(content: std.json.Value) -> std.json.Value {
+    member(member(member(content, "content"), "application/json"), "schema")
+}
+
+/// How fal names the schemas of `fal-ai/flux-2/klein/realtime`, in lowercase: `flux2kleinrealtime`.
+priv fn schema_name(endpoint: str) -> str {
+    let at = endpoint.find("/") ?? 0
+    std.text.ascii_lower_str(endpoint[at..].clone().replace("/", "").replace("-", "").replace("_", "").replace(".", ""))
+}
+
+/// The schema of a model's input, or null. Realtime models have no paths, and only the names of
+/// their schemas tell them apart.
+priv fn input_schema(doc: std.json.Value) -> std.json.Value {
+    if member(doc, "paths") is .Object { values, .. } {
+        for i in 0..values.len() {
+            if values[i].get_view("post") is .Some(post) {
+                return resolve(doc, json_schema(member(post, "requestBody")))
+            }
+        }
+    }
+    named_schema(doc, "input")
+}
+
+priv fn output_schema(doc: std.json.Value) -> std.json.Value {
+    if member(doc, "paths") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            // The result path ends with the id, unlike the status path.
+            if keys[i].ends_with("/requests/{request_id}") {
+                let ok = member(member(member(values[i], "get"), "responses"), "200")
+                return resolve(doc, json_schema(ok))
+            }
+        }
+    }
+    named_schema(doc, "output")
+}
+
+priv fn named_schema(doc: std.json.Value, suffix: str) -> std.json.Value {
+    let wanted = "${schema_name(text(member(member(doc, "info"), "x-fal-metadata"), "endpointId"))}$suffix"
+    if member(member(doc, "components"), "schemas") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if std.text.ascii_lower_str(keys[i]) == wanted { return values[i].clone() }
+        }
+    }
+    .Null
+}
+
+/// Whether the model has a path that takes requests.
+priv fn is_queued(doc: std.json.Value) -> bool {
+    if member(doc, "paths") is .Object { values, .. } {
+        for i in 0..values.len() { if values[i].get_view("post") is .Some(_) { return true } }
+    }
+    false
+}
+
+priv fn read_schema(doc: std.json.Value) -> Schema {
+    let meta = member(member(doc, "info"), "x-fal-metadata")
+    Schema {
+        queued: is_queued(doc),
+        endpoint: text(meta, "endpointId"),
+        category: text(meta, "category"),
+        about: text(meta, "about"),
+        input: read_fields(doc, input_schema(doc), 0),
+        output: read_fields(doc, output_schema(doc), 0),
+        raw: doc.clone(),
+    }
+}
+
+priv fn schema_request(c: Client, endpoint: Endpoint) -> http.ClientRequest {
+    let url = with_param("${c.hosts.site}/api/openapi/queue/openapi.json", "endpoint_id", endpoint.to_text())
+    http.ClientRequest.get(url).with_max_response_bytes(MAX_ANSWER_BYTES)
+}
+
+priv fn schema_of(endpoint: Endpoint, answer: Result<std.json.Value, Error>) -> Schema fails { Error } {
+    let missing = "fal has no schema of ${endpoint.to_text()}; the name may be wrong, or the model private"
+    match answer {
+        .Ok(doc) => if doc.is_object() { read_schema(doc) } else { fail invalid(missing) },
+        .Err(e) => {
+            if e is .Api { status: 404, .. } { fail invalid(missing) }
+            fail e.clone()
+        },
+    }
+}
+
+/// Reads what a model takes and returns. Needs no key.
+pub fn Client.schema(c: Client, endpoint: Endpoint) -> Schema needs { http.Client, std.sys.Clock } fails { Error } {
+    schema_of(endpoint, try read(without_key(c), schema_request(c, endpoint)))?
+}
+
+/// Like [[fal.Client.schema]], but gives up after one try of ten seconds, for uses that can do
+/// without.
+pub fn Client.schema_once(c: Client, endpoint: Endpoint) -> Schema needs { http.Client } fails { Error } {
+    let quick = http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 10_000 }
+    schema_of(endpoint, try send(without_key(c), schema_request(c, endpoint).with_timeout(quick)))?
+}
+
+/// The website needs no key, so it does not get one.
+priv fn without_key(c: Client) -> Client { Client { key: .None, hosts: c.hosts.clone() } }
+
+pub struct Price { pub endpoint: str, pub amount: f64, pub unit: str, pub currency: str }
+
+/// Reads what a unit of a model's work costs this account, such as an image or a second of video.
+pub fn Client.price(c: Client, endpoint: Endpoint) -> Price needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/models/pricing", "endpoint_id", endpoint.to_text())
+    let found = members(read(c, http.ClientRequest.get(url))?, "prices")
+    if found.len() == 0 { fail invalid("fal lists no price for ${endpoint.to_text()}") }
+    Price {
+        endpoint: text(found[0], "endpoint_id"),
+        amount: opt_f64(found[0], "unit_price") ?? 0.0,
+        unit: text(found[0], "unit"),
+        currency: text(found[0], "currency"),
+    }
+}
+
+pub struct Estimate {
+    /// In US dollars, or `.None` when fal cannot tell.
+    pub total: Option<str>,
+    /// `exact`, `approximate` or `unavailable`.
+    pub confidence: str,
+    /// Why there is no total, or what it leaves out.
+    pub notes: Vec<str>,
+    pub raw: std.json.Value,
+}
+
+/// Asks what a call would cost this account, without making it. This is free.
+pub fn Client.estimate(c: Client, endpoint: Endpoint, input: std.json.Value) -> Estimate
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    if !input.is_object() { fail invalid("the input of a model must be a JSON object") }
+    let item = std.json.object()
+    put_text(mut item, "endpoint_id", endpoint.to_text())
+    item.push("input", input)
+    let body = std.json.object()
+    body.push("items", json_list([std.json.ObjectBuilder.finish(move item)]))
+    let url = with_param("${c.hosts.platform}/models/pricing/estimate", "expand", "account_pricing")
+    let req = http.ClientRequest.post(url).with_json_body(std.json.ObjectBuilder.finish(move body).encode())
+    let res = read(c, req)?
+    let notes: Vec<str> = []
+    for i in members(res, "items") {
+        for w in members(i, "warnings") { notes.push(text(w, "message")) }
+        let problem = member(i, "error")
+        if problem.is_object() {
+            notes.push(text(problem, "message"))
+            for e in members(problem, "errors") { notes.push("${location(e)}: ${text(e, "msg")}") }
+        }
+    }
+    Estimate { total: opt_text(res, "cost_total"), confidence: text(res, "confidence"), notes, raw: res }
+}
+
+pub struct Account { pub username: str, pub balance: Option<f64>, pub currency: str }
+
+/// Reads the account behind the key and its credits.
+pub fn Client.account(c: Client) -> Account needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/account/billing", "expand", "credits")
+    let res = read(c, http.ClientRequest.get(url))?
+    let credits = member(res, "credits")
+    Account {
+        username: text(res, "username"),
+        balance: opt_f64(credits, "current_balance"),
+        currency: text(credits, "currency"),
+    }
+}

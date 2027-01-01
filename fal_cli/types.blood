@@ -1,0 +1,268 @@
+namespace fal_cli
+
+// `fal types` writes Blood code for the input and output of a model from its schema.
+
+/// Splits a name into lowercase words: `flux-2/klein` is `flux 2 klein`.
+fn words_of(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let was_lower = false
+    for b in std.bytes.of_str(name) {
+        let is_upper = b >= 'A' && b <= 'Z'
+        let is_lower = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if (!is_upper && !is_lower) || (is_upper && was_lower) {
+            if !word.is_empty() { out.push(word.clone()) }
+            word = ""
+        }
+        if is_upper || is_lower { word.push(std.text.from_utf8_lossy([if is_upper { b + 32 } else { b }])) }
+        was_lower = is_lower
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+fn capital(s: str) -> str {
+    if s.is_empty() || !s.is_char_boundary(1) { return s.clone() }
+    "${std.text.ascii_upper_str(s[..1].clone())}${s[1..]}"
+}
+
+fn pascal(name: str) -> str { std.text.join([capital(w) for w in words_of(name)], "") }
+
+fn starts_with_digit(s: str) -> bool { !s.is_empty() && s.byte(0) >= '0' && s.byte(0) <= '9' }
+
+/// A field name as Blood takes it. Keywords and names that are not plain get changed.
+fn field_ident(name: str) -> str {
+    let plain = std.text.join(words_of(name), "_")
+    if plain.is_empty() { return "field" }
+    if starts_with_digit(plain) { return "n$plain" }
+    for k in KEYWORDS { if k == plain { return "r#$plain" } }
+    plain
+}
+
+const KEYWORDS: [str; 44] = [
+    "as", "assert", "break", "catch", "const", "continue", "defer", "else", "ensures", "enum", "errdefer", "extern",
+    "fail", "fails", "false", "fn", "for", "from", "if", "impl", "in", "is", "layer", "let", "linear", "loop", "match",
+    "move", "mut", "namespace", "needs", "priv", "provide", "pub", "recur", "region", "requires", "return", "service",
+    "struct", "test", "trait", "true", "type",
+]
+
+fn string_literal(s: str) -> str { std.json.encode(s).replace("$$", "$$$$") }
+
+/// A type that a field needs, and the code that defines it.
+enum Shape {
+    Text, Int, Float, Bool, Json, Texts,
+    /// A struct of its own.
+    Object(str),
+    Objects(str),
+    /// An enum of its own.
+    Choice(str),
+}
+
+fn Shape.type_name(s: Shape) -> str {
+    match s {
+        .Text => "str",
+        .Int => "i64",
+        .Float => "f64",
+        .Bool => "bool",
+        .Json => "std.json.Value",
+        .Texts => "Vec<str>",
+        .Object(name) | .Choice(name) => name.clone(),
+        .Objects(name) => "Vec<$name>",
+    }
+}
+
+/// `owner` names the struct that the field is in. In an output a choice is plain text, because
+/// fal may add values.
+fn shape_of(f: fal.Field, owner: str, is_input: bool) -> Shape {
+    let own = "$owner${pascal(f.name)}"
+    match f.kind {
+        "string" => if is_input && !f.options.is_empty() { .Choice(own) } else { .Text },
+        "integer" => .Int,
+        "number" => .Float,
+        "boolean" => .Bool,
+        "list of string" => .Texts,
+        "object" => if f.fields.is_empty() { .Json } else { .Object(own) },
+        "list of object" => if f.fields.is_empty() { .Json } else { .Objects(own) },
+        "object or string" | "string or object" => {
+            if is_input && !f.fields.is_empty() && !f.options.is_empty() { .Choice(own) } else { .Json }
+        },
+        _ => .Json,
+    }
+}
+
+fn doc_lines(text: str, indent: str) -> str {
+    // Double brackets would be read as a link.
+    if text.is_empty() { "" } else { "$indent/// ${text.replace("[[", "[ [").replace("\r", " ").replace("\n", " ")}\n" }
+}
+
+fn limits(f: fal.Field) -> str {
+    let parts: Vec<str> = []
+    if f.default_value is .Some(d) { if d.len() < 80 { parts.push("default $d") } }
+    if f.minimum is .Some(n) { parts.push("from $n") }
+    if f.maximum is .Some(n) { parts.push("up to $n") }
+    if parts.is_empty() { return "" }
+    "${capital(std.text.join(parts, ", "))}."
+}
+
+/// Gives each name once: a second `a` becomes `a2`.
+fn unique(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let name = n.clone()
+        let i: u64 = 2
+        while out.contains(name) {
+            name = "$n$i"
+            i = i + 1
+        }
+        out.push(name)
+    }
+    out
+}
+
+/// The code that turns `value`, of the given shape, into JSON.
+fn to_json_code(s: Shape, value: str) -> str {
+    match s {
+        .Text => "fal.json_text($value)",
+        .Int => "fal.json_int($value)",
+        .Float => "fal.json_float($value)",
+        .Bool => "fal.json_bool($value)",
+        .Json => value.clone(),
+        .Texts => "fal.json_list([fal.json_text(x) for x in $value])",
+        .Object(_) | .Choice(_) => "$value.to_json()",
+        .Objects(_) => "fal.json_list([x.to_json() for x in $value])",
+    }
+}
+
+fn choice_code(f: fal.Field, name: str) -> str {
+    let names = unique([option_ident(o) for o in f.options])
+    let out = "pub enum $name {\n"
+    for i in 0..names.len() {
+        if names[i] != f.options[i] { out.push("    /// `${f.options[i].replace("`", "'")}`\n") }
+        out.push("    ${names[i]},\n")
+    }
+    if !f.fields.is_empty() { out.push("    Custom(${name}Custom),\n") }
+    out.push("    /// A value that the schema did not have yet.\n    Other(str),\n}\n\n")
+    out.push("pub fn $name.to_json(x: $name) -> std.json.Value {\n    match x {\n")
+    for i in 0..names.len() { out.push("        .${names[i]} => fal.json_text(${string_literal(f.options[i])}),\n") }
+    if !f.fields.is_empty() { out.push("        .Custom(custom) => custom.to_json(),\n") }
+    out.push("        .Other(text) => fal.json_text(text),\n    }\n}\n\n")
+    if !f.fields.is_empty() { out.push(input_code("${name}Custom", "", f.fields)) }
+    out
+}
+
+fn option_ident(option: str) -> str {
+    let p = pascal(option)
+    // `Custom` and `Other` have a meaning of their own.
+    if p.is_empty() || p == "Custom" || p == "Other" || starts_with_digit(p) { "V$p" } else { p }
+}
+
+/// The mark of a struct that holds only numbers and booleans.
+fn copy_mark(fields: Vec<fal.Field>) -> str {
+    for f in fields { if f.kind != "integer" && f.kind != "number" && f.kind != "boolean" { return "" } }
+    if fields.is_empty() { "" } else { "@derive(Copy)\n" }
+}
+
+/// A struct that is sent, its `to_json`, and the types of its fields.
+fn input_code(name: str, about: str, fields: Vec<fal.Field>) -> str {
+    let idents = unique([field_ident(f.name) for f in fields])
+    let inner = ""
+    let out = doc_lines(about, "")
+    out.push(copy_mark(fields))
+    out.push("pub struct $name {\n")
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let shape = shape_of(f, name, true)
+        out.push(doc_lines(f.description, "    "))
+        out.push(doc_lines(limits(f), "    "))
+        out.push("    pub ${idents[i]}: ${if f.required { shape.type_name() } else { "Option<${shape.type_name()}> = .None" }},\n")
+        inner.push(match shape {
+            .Object(own) | .Objects(own) => input_code(own, "", f.fields),
+            .Choice(own) => choice_code(f, own),
+            _ => "",
+        })
+    }
+    out.push("}\n\n")
+    out.push("pub fn $name.to_json(${if fields.is_empty() { "_x" } else { "x" }}: $name) -> std.json.Value {\n")
+    out.push("    let out = std.json.object()\n")
+    for i in 0..fields.len() {
+        let shape = shape_of(fields[i], name, true)
+        let key = string_literal(fields[i].name)
+        if fields[i].required {
+            out.push("    out.push($key, ${to_json_code(shape, "x.${idents[i]}")})\n")
+        } else {
+            out.push("    if x.${idents[i]} is .Some(v) { out.push($key, ${to_json_code(shape, "v")}) }\n")
+        }
+    }
+    out.push("    std.json.ObjectBuilder.finish(move out)\n}\n\n")
+    out.push(inner)
+    out
+}
+
+/// A struct that is received. Nothing in it is certain, because the run is already paid when it
+/// turns out that an answer differs from its schema.
+fn output_code(name: str, about: str, fields: Vec<fal.Field>, with_raw: bool) -> str {
+    let taken: Vec<str> = ["raw"]
+    for f in fields { taken.push(field_ident(f.name)) }
+    let idents = unique(taken)
+    let inner = ""
+    let out = doc_lines(about, "")
+    if !with_raw { out.push(copy_mark(fields)) }
+    out.push("pub struct $name {\n")
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let shape = shape_of(f, name, false)
+        out.push(doc_lines(f.description, "    "))
+        let kind = shape.type_name()
+        out.push("    pub ${idents[i + 1]}: ${if kind.starts_with("Vec<") { kind } else { "Option<$kind>" }},\n")
+        if shape is .Object(own) { inner.push(output_code(own, "", f.fields, false)) }
+        if shape is .Objects(own) { inner.push(output_code(own, "", f.fields, false)) }
+    }
+    if with_raw { out.push("    /// The whole answer. [[fal.files_of]] finds the files in it.\n    pub raw: std.json.Value,\n") }
+    out.push("}\n\npub fn $name.read(${if fields.is_empty() && !with_raw { "_v" } else { "v" }}: std.json.Value) -> $name {\n    $name {\n")
+    for i in 0..fields.len() {
+        let key = string_literal(fields[i].name)
+        let code = match shape_of(fields[i], name, false) {
+            .Text | .Choice(_) => "fal.read_text(v, $key)",
+            .Int => "fal.read_int(v, $key)",
+            .Float => "fal.read_float(v, $key)",
+            .Bool => "fal.read_bool(v, $key)",
+            .Json => "fal.read_json(v, $key)",
+            .Texts => "fal.read_texts(v, $key)",
+            .Object(own) => "if fal.read_json(v, $key) is .Some(x) { .Some($own.read(x)) } else { .None }",
+            .Objects(own) => "[$own.read(x) for x in fal.read_list(v, $key)]",
+        }
+        out.push("        ${idents[i + 1]}: $code,\n")
+    }
+    if with_raw { out.push("        raw: v.clone(),\n") }
+    out.push("    }\n}\n\n")
+    out.push(inner)
+    out
+}
+
+/// The name of a model in code: its address without the owner, unless that starts with a digit.
+fn model_name(endpoint: str) -> str {
+    let at = endpoint.find("/") ?? 0
+    let short = pascal(endpoint[at..])
+    if short.is_empty() || starts_with_digit(short) { "M${pascal(endpoint)}" } else { short }
+}
+
+/// The code for one model. `name` is the start of all its types.
+fn model_code(s: fal.Schema, name: str) -> str {
+    let out = input_code("${name}Input", "What `${s.endpoint}` takes. ${s.about}", s.input)
+    out.push(output_code("${name}Output", "What `${s.endpoint}` returns.", s.output, true))
+    if s.queued {
+        out.push("/// Runs `${s.endpoint}` through the queue. This spends money. See [[fal.Client.subscribe]].\n")
+        out.push("pub fn ${name}Input.run(x: ${name}Input, c: fal.Client, options: fal.SubmitOptions, wait: fal.WaitOptions) -> ${name}Output\n")
+        out.push("    needs { http.Client, std.sys.Clock } fails { fal.Error } {\n")
+        out.push("    ${name}Output.read(c.subscribe(fal.Endpoint.parse(${string_literal(s.endpoint)})?, x.to_json(), options, wait)?)\n}\n\n")
+    }
+    out
+}
+
+fn types_code(schemas: Vec<fal.Schema>, space: str) -> str {
+    let names = unique([model_name(s.endpoint) for s in schemas])
+    let out = "// Written by `fal types`. Do not edit: run it again.\n"
+    out.push("namespace $space\n\n")
+    for i in 0..schemas.len() { out.push(model_code(schemas[i], names[i])) }
+    "${out.trim()}\n"
+}

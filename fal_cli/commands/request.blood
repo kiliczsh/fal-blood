@@ -1,0 +1,92 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct StatusArgs {
+    /// The model the request is for; without it, shows the account
+    @cli.Command(positional: true)
+    model: Option<str>
+    /// The request id
+    @cli.Command(positional: true)
+    request: Option<str>
+    /// Wait until the request is done
+    @cli.Command(short: "w")
+    wait: bool
+    /// Seconds to wait
+    timeout: u64 = 600
+    /// Show the log lines of the model; fal shows them only to its owner
+    logs: bool
+    /// Print the status as JSON
+    json: bool
+}
+
+fn request_of(model: str, id: str) -> fal.Request fails { fal.Error } {
+    fal.Request.new(fal.Endpoint.parse(model)?, id)?
+}
+
+fn status(a: StatusArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let .Some(model) = a.model else { return account()? }
+    let .Some(id) = a.request else { fail bad_input("add the id of the request; 'fal requests $model' lists them") }
+    let r = request_of(model, id)?
+    let c = connect()?
+    let s = if a.wait { follow(c, r, fal.WaitOptions { timeout_s: a.timeout, logs: a.logs }, false)? } else { c.status(r, a.logs)? }
+    if a.json {
+        show_json(s.raw)?
+    } else {
+        say(s.describe())?
+        if !a.wait { for l in s.logs { note("| ${l.message}") } }
+        if s.inference_s is .Some(t) { note("ran for ${std.text.fmt_f64_fixed(t, 2)} seconds") }
+    }
+    if s.error is .Some(why) {
+        let kind = if s.error_kind.is_empty() { "" } else { " (${s.error_kind})" }
+        note("fal: $why$kind")
+        return EXIT_FAILED
+    }
+    EXIT_OK
+}
+
+@derive(cli.Command)
+struct ResultArgs {
+    /// The model the request is for
+    @cli.Command(positional: true)
+    model: str
+    /// The request id
+    @cli.Command(positional: true)
+    request: str
+    /// Save the files of the output in this folder
+    @cli.Command(short: "o", value_name: "DIR")
+    output: Option<str>
+    /// Print the whole output as JSON
+    json: bool
+}
+
+fn result(a: ResultArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let r = request_of(a.model, a.request)?
+    let c = connect()?
+    show_output(c, c.result(r)?, a.json, a.output)?
+}
+
+@derive(cli.Command)
+struct CancelArgs {
+    /// The model the request is for
+    @cli.Command(positional: true)
+    model: str
+    /// The request id
+    @cli.Command(positional: true)
+    request: str
+}
+
+fn cancel(a: CancelArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let r = request_of(a.model, a.request)?
+    match connect()?.cancel(r)? {
+        .Removed => note("cancelled ${r.id} before it ran"),
+        .Requested => note("asked ${r.id} to stop; the model decides whether it does"),
+        .AlreadyDone => {
+            note("fal: ${r.id} was already done")
+            return EXIT_FAILED
+        },
+    }
+    EXIT_OK
+}

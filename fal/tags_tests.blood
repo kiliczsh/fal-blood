@@ -1,0 +1,40 @@
+namespace fal
+
+test "tags are checked, because fal drops a wrong one without a word" {
+    assert Tag.parse(" Team = a=b ")? == Tag { key: "team", value: "a=b" }
+    assert Tag.parse("x=Acme (EU)")?.value == "Acme (EU)"
+    for bad in ["x", "=x", "x=", "fal.x=1", "a b=1", "x=a,b", "x=*", "x=(untagged)", "x=ç"] {
+        let r: Result<Tag, Error> = try Tag.parse(bad)
+        assert r is .Err(_)
+    }
+    assert tags_header([Tag.parse("a=1")?, Tag.parse("b=2")?])? == "a=1,b=2"
+    let many: Result<str, Error> = try tags_header([Tag { key: "k$i", value: "v" } for i in 0..11])
+    assert many is .Err(_)
+    let long = std.text.from_utf8(Vec.filled<u8>(250, 0x61))?
+    let big: Result<str, Error> = try tags_header([Tag { key: "k$i", value: long.clone() } for i in 0..5])
+    assert big is .Err(_)
+}
+
+test "usage is split by tags" {
+    provide { http.Client.Stub(api([reply(.Get, "/v1/models/usage", 200, r#"{"time_series":[{"bucket":"b","results":[{"endpoint_id":"a/b","unit":"image","quantity":1,"cost_total":1,"currency":"USD","tags":{"team":"x"}},{"endpoint_id":"a/b","unit":"image","quantity":1,"cost_total":2,"currency":"USD","tags":{"team":null}}]}],"has_more":false}"#)])), std.sys.Clock.Test } {
+        let total = total_usage(Client.new("k").usage(UsageQuery { tags: [Tag.parse("team=x")?, Tag.parse("env=p")?] })?)
+        assert total.len() == 2 && total[0].tags[0].value == UNTAGGED && total[1].tags[0].value == "x"
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("&source=tagged-estimate&tag=team%3Dx&tag=env%3Dp")
+        let _ = Client.new("k").usage(UsageQuery {})?
+        assert !http.ClientStubCtrl.requests()[1].url.contains("source=")
+    }
+}
+
+test "deleting names each file, and is never repeated" {
+    provide { http.Client.Stub(api([reply(.Delete, "/v1/models/requests/r-1/payloads", 200, r#"{"cdn_delete_results":[{"link":"u","exception":null},{"link":"w","exception":"busy"}]}"#)])) } {
+        let files = Client.new("k").delete_payloads("r-1")?
+        assert files[0] == DeletedFile { url: "u", error: .None } && (files[1].error ?? "") == "busy"
+        let bad: Result<Vec<DeletedFile>, Error> = try Client.new("k").delete_payloads("../x")
+        assert bad is .Err(_)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let r: Result<Vec<DeletedFile>, Error> = try Client.new("k").delete_payloads("r-1")
+        assert r is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

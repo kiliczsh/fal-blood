@@ -1,0 +1,143 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct ModelsArgs {
+    /// Words to search for
+    @cli.Command(positional: true)
+    search: Option<str>
+    /// Only models of this category, such as text-to-image
+    @cli.Command(short: "c")
+    category: Option<str>
+    /// How many models to list
+    @cli.Command(short: "n")
+    limit: u64 = 20
+    /// Newest first
+    recent: bool
+    /// Also list deprecated models
+    all: bool
+    /// Print the models as JSON
+    json: bool
+}
+
+fn models(a: ModelsArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if a.limit == 0 { fail bad_input("--limit must be at least 1") }
+    let c = connect_if_possible()?
+    let found: Vec<fal.Model> = []
+    let cursor: Option<str> = .None
+    // fal may give fewer models at a time than asked for.
+    loop {
+        let page = c.models(fal.ModelQuery {
+            search: a.search.clone() ?? "",
+            category: a.category.clone() ?? "",
+            include_deprecated: a.all,
+            newest_first: a.recent,
+            limit: std.num.min(a.limit, 50),
+            cursor,
+        })?
+        for m in page.models { if found.len() < a.limit { found.push(m.clone()) } }
+        cursor = page.next.clone()
+        if cursor is .None || found.len() >= a.limit || page.models.is_empty() { break }
+    }
+    if a.json {
+        show_json(fal.json_list([m.raw.clone() for m in found]))?
+        return EXIT_OK
+    }
+    for m in found { say("${m.id}\t${m.category}\t${m.title}")? }
+    let more = if cursor is .Some(_) { ", and there are more" } else { "" }
+    note("${found.len()} models$more")
+    EXIT_OK
+}
+
+@derive(cli.Command)
+struct ModelArgs {
+    /// The model, such as fal-ai/flux/schnell
+    @cli.Command(positional: true)
+    model: str
+    /// Print its OpenAPI document
+    json: bool
+}
+
+fn show_fields(fields: Vec<fal.Field>, indent: str) needs { std.sys.Stdio } fails { fal.Error } {
+    for f in fields {
+        let about = f.kind.clone()
+        if f.required { about.push(", required") }
+        if f.default_value is .Some(d) { about.push(", default $d") }
+        if f.minimum is .Some(n) { about.push(", from $n") }
+        if f.maximum is .Some(n) { about.push(", up to $n") }
+        say("$indent${f.name} ($about)")?
+        if !f.description.is_empty() { say("$indent    ${f.description}")? }
+        if f.options.len() > 0 { say("$indent    one of: ${std.text.join(f.options, ", ")}")? }
+        show_fields(f.fields, "$indent    ")?
+    }
+}
+
+fn model(a: ModelArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { fal.Error } {
+    let s = fal.Client.anonymous().schema(fal.Endpoint.parse(a.model)?)?
+    if a.json {
+        show_json(s.raw)?
+        return EXIT_OK
+    }
+    say("${s.endpoint} (${s.category})")?
+    if !s.about.is_empty() { say(s.about)? }
+    say("\nInput:")?
+    show_fields(s.input, "  ")?
+    say("\nOutput:")?
+    show_fields(s.output, "  ")?
+    EXIT_OK
+}
+
+@derive(cli.Command)
+struct PriceArgs {
+    /// The model, such as fal-ai/flux/schnell
+    @cli.Command(positional: true)
+    model: str
+}
+
+fn price(a: PriceArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let p = connect()?.price(fal.Endpoint.parse(a.model)?)?
+    say("${amount(p.amount, p.currency)} per ${p.unit}")?
+    EXIT_OK
+}
+
+@derive(cli.Command)
+struct EstimateArgs {
+    /// The model, such as fal-ai/flux/schnell
+    @cli.Command(positional: true)
+    model: str
+    /// The prompt; short for -i prompt=TEXT
+    @cli.Command(short: "p")
+    prompt: Option<str>
+    /// An input: KEY=TEXT, or KEY:=JSON for a number, boolean or list; a.b reaches into an object and a.0 into a list; repeatable
+    @cli.Command(short: "i", value_name: "KEY=VALUE")
+    input: Vec<str>
+    /// The whole input as JSON, @FILE or - for standard input
+    @cli.Command(value_name: "JSON")
+    input_json: Option<str>
+    /// Print the estimate as JSON
+    json: bool
+}
+
+fn estimate(a: EstimateArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let endpoint = fal.Endpoint.parse(a.model)?
+    let c = connect()?
+    let input = build_input(Inputs { prompt: a.prompt.clone(), input: a.input.clone(), file: [], json: a.input_json.clone() })?
+    let e = c.estimate(endpoint, input)?
+    if a.json {
+        show_json(e.raw)?
+        return EXIT_OK
+    }
+    for n in e.notes { note(n) }
+    let .Some(total) = e.total else {
+        note("fal cannot estimate this run; 'fal price' shows the unit price")
+        return EXIT_FAILED
+    }
+    let dollars = std.num.parse_f64(total) catch {
+        _ => fail fal.Error.Decode { status: 200, message: "the estimate is not a number" }
+    }
+    say("${amount(dollars, "USD")} (${e.confidence})")?
+    EXIT_OK
+}

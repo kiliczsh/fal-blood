@@ -1,0 +1,80 @@
+namespace fal
+
+/// The problems of `input` under a schema with these properties, one per line.
+fn problems(schema: str, input: str) -> str fails { std.json.Bad } {
+    let doc = json("{\"components\":{\"schemas\":{\"Size\":{\"type\":\"object\",\"required\":[\"width\"],\"properties\":{\"width\":{\"type\":\"integer\",\"exclusiveMinimum\":0}}},\"Tree\":{\"properties\":{\"child\":{\"$$ref\":\"#/components/schemas/Tree\"}}},\"Loop\":{\"anyOf\":[{\"$$ref\":\"#/components/schemas/Loop\"}]}}},\"paths\":{\"/a/b\":{\"post\":{\"requestBody\":{\"content\":{\"application/json\":{\"schema\":$schema}}}}}}}")?
+    std.text.join(["${p.at} ${p.message}" for p in read_schema(doc).check(json(input)?)], "\n")
+}
+
+fn one(field: str, value: str) -> str fails { std.json.Bad } {
+    problems("{\"type\":\"object\",\"properties\":{\"x\":$field}}", "{\"x\":$value}")?
+}
+
+test "types, and numbers written as text" {
+    assert one(r#"{"type":"integer"}"#, "2.5")? == "x must be integer, not 2.5"
+    assert one(r#"{"type":"integer"}"#, "\"two\"")? == "x must be integer, not \"two\""
+    assert one(r#"{"type":"string"}"#, "3")? == "x must be string, not 3"
+    assert one(r#"{"type":"string"}"#, "null")? == "x must be string, not null"
+    assert one(r#"{"type":"array","items":{"type":"string"}}"#, "\"a\"")? == "x must be array, not \"a\""
+    assert one(r#"{"type":"array","items":{"type":"string"}}"#, "[\"a\",1]")? == "x.1 must be string, not 1"
+    for (field, value) in [
+        ("integer", "2"), ("integer", "2.0"), ("integer", "\"2\""), ("number", "1"), ("number", "\"0.5\""),
+        ("boolean", "true"), ("boolean", "\"false\""), ("string", "\"\""), ("array", "[]"), ("object", "{\"any\":1}"),
+    ] { assert one("{\"type\":\"$field\"}", value)? == "" }
+}
+
+test "choices and limits" {
+    assert one(r#"{"type":"string","enum":["a","b"]}"#, "\"c\"")? == "x must be one of a, b, not \"c\""
+    assert one(r#"{"type":"string","const":"a"}"#, "\"a\"")? == ""
+    assert one(r#"{"type":"integer","enum":[1,2]}"#, "2")? == ""
+    assert one(r#"{"type":"number","minimum":0.5,"maximum":1}"#, "2")? == "x must be at most 1, not 2"
+    assert one(r#"{"type":"number","minimum":0.5}"#, "\"0.1\"")? == "x must be at least 0.5, not \"0.1\""
+    assert one(r#"{"type":"string","maxLength":2}"#, "\"çğ\"")? == ""
+    assert one(r#"{"type":"string","maxLength":2}"#, "\"abc\"")? == "x must have at most 2 characters, not 3"
+    assert one(r#"{"type":"array","minItems":1}"#, "[]")? == "x must have at least 1 items, not 0"
+}
+
+test "a value may take any of several forms" {
+    let size = r##"{"anyOf":[{"$ref":"#/components/schemas/Size"},{"type":"string","enum":["big"]},{"type":"null"}]}"##
+    for ok in ["\"big\"", "null", "{\"width\":1}"] { assert one(size, ok)? == "" }
+    assert one(size, "\"bg\"")? == "x must be one of big, not \"bg\""
+    assert one(size, "{\"width\":0}")? == "x.width must be more than 0, not 0"
+    assert one(size, "{}")? == "x.width is missing"
+    assert one(size, "[1]")? == "x must be object or string or null, not a list"
+    // Free text beside an enum.
+    assert one(r#"{"anyOf":[{"type":"string","enum":["a"]},{"type":"string"}]}"#, "\"z\"")? == ""
+    assert one(r#"{"type":["string","null"]}"#, "null")? == ""
+    assert one("{}", "[1]")? == ""
+}
+
+test "names that the model does not know" {
+    let s = r#"{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"image_url":{"type":"string"}}}"#
+    assert problems(s, r#"{"promt":"x"}"#)? == "prompt is missing\npromt is not an input of the model; did you mean prompt?"
+    assert problems(s, r#"{"prompt":"x","image":"u"}"#)? == "image is not an input of the model; did you mean image_url?"
+    assert problems(s, r#"{"prompt":"x","zebra":1}"#)? == "zebra is not an input of the model"
+    assert problems(r#"{"type":"object","additionalProperties":true,"properties":{"a":{}}}"#, r#"{"b":1}"#)? == ""
+    assert problems(r#"{"type":"object"}"#, r#"{"b":1}"#)? == ""
+}
+
+test "schemas that contain themselves end, and a missing schema passes" {
+    assert one(r##"{"$ref":"#/components/schemas/Tree"}"##, r#"{"child":{"child":{"child":{}}}}"#)? == ""
+    assert one(r##"{"$ref":"#/components/schemas/Loop"}"##, "1")? == ""
+    assert read_schema(json("{}")?).check(hi()).is_empty()
+}
+
+test "long values are cut in messages" {
+    let long = Vec.filled<u8>(200, 0x61)
+    let text_value = std.text.from_utf8(long)?
+    assert one(r#"{"type":"integer"}"#, "\"$text_value\"")?.len() < 100
+}
+
+test "a schema in parts is read as a whole" {
+    // fal writes "give at least one of these" like this.
+    let s = r#"{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"image_urls":{"type":"array"},"pdf_url":{"type":"string"}},"anyOf":[{"required":["image_urls"],"properties":{"image_urls":{"minItems":1}}},{"required":["pdf_url"],"properties":{"pdf_url":{"type":"string","minLength":1}}}]}"#
+    assert problems(s, r#"{"prompt":"x","pdf_url":"u"}"#)? == ""
+    assert problems(s, r#"{"prompt":"x"}"#)? == "input needs one of image_urls, pdf_url"
+    assert problems(s, r#"{"prompt":"x","pdf_url":"u","nope":1}"#)? == "nope is not an input of the model"
+    let all = r#"{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"integer"}}}]}"#
+    assert problems(all, r#"{"a":"x","b":1}"#)? == ""
+    assert problems(all, r#"{"a":"x","b":"y","c":1}"#)? == "b must be integer, not \"y\"\nc is not an input of the model"
+}

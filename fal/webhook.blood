@@ -1,0 +1,75 @@
+namespace fal
+
+/// A call to your webhook, before it is trusted. Each part but the body is a header of the same
+/// name: `X-Fal-Webhook-Request-Id`, `-User-Id`, `-Timestamp` and `-Signature`.
+pub struct WebhookCall {
+    pub request_id: str,
+    pub user_id: str,
+    /// Seconds since 1970, as sent.
+    pub timestamp: str,
+    /// Hexadecimal, as sent.
+    pub signature: str,
+    /// The body as it came, before any parsing.
+    pub body: Vec<u8>,
+}
+
+/// What a webhook says.
+pub struct WebhookResult {
+    pub request_id: str,
+    pub succeeded: bool,
+    pub error: str,
+    /// The model's output, or the details of the failure. Null when `payload_error` says why.
+    pub payload: std.json.Value,
+    pub payload_error: str,
+}
+
+/// How far the clocks may be apart, as fal asks.
+const WEBHOOK_LEEWAY_S: i64 = 300
+
+/// Reads the public keys that sign webhooks. Keep them for up to 24 hours.
+pub fn Client.webhook_keys(c: Client) -> Vec<crypto.ed25519.PublicKey>
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let doc = read(without_key(c), http.ClientRequest.get("${c.hosts.rest}/.well-known/jwks.json"))?
+    let keys: Vec<crypto.ed25519.PublicKey> = []
+    for k in members(doc, "keys") {
+        // fal pads the value, although the standard does not.
+        let x = std.bytes.of_str(text(k, "x").replace("=", ""))
+        let bytes = std.enc.base64_decode_vec(x, .UrlNoPad) catch { std.Malformed { .. } => continue }
+        // Keys of another kind may come along one day.
+        if bytes.len() == 32 {
+            keys.push(crypto.ed25519.PublicKey.from_bytes(bytes) catch {
+                _ => fail Error.Decode { status: 200, message: "a webhook key cannot be read" }
+            })
+        }
+    }
+    if keys.len() == 0 { fail Error.Decode { status: 200, message: "fal listed no webhook keys" } }
+    keys
+}
+
+/// Checks that fal sent the call within the last five minutes, and reads it. A call that fails
+/// this check may come from anyone: answer it with an error and use nothing of it.
+pub fn verify_webhook(call: WebhookCall, keys: Vec<crypto.ed25519.PublicKey>) -> WebhookResult
+    needs { crypto.Crypto, std.sys.Clock } fails { Error } {
+    let sent = std.num.parse_i64(call.timestamp) catch { _ => fail invalid("the webhook's timestamp is not a number") }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if sent < now - WEBHOOK_LEEWAY_S || sent > now + WEBHOOK_LEEWAY_S {
+        fail invalid("the webhook's timestamp is more than five minutes off")
+    }
+    let bytes = std.enc.hex_decode_vec(call.signature) catch { _ => fail invalid("the webhook's signature is not valid") }
+    let signature = crypto.ed25519.Signature.from_bytes(bytes) catch {
+        _ => fail invalid("the webhook's signature is not valid")
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(call.body))
+    let message = std.bytes.of_str("${call.request_id}\n${call.user_id}\n${call.timestamp}\n$digest")
+    let trusted = false
+    for k in keys { if k.verify(message, signature) { trusted = true } }
+    if !trusted { fail invalid("the webhook's signature is not valid") }
+    let v = parse_body(200, call.body)?
+    WebhookResult {
+        request_id: text(v, "request_id"),
+        succeeded: text(v, "status") == "OK",
+        error: text(v, "error"),
+        payload: member(v, "payload"),
+        payload_error: text(v, "payload_error"),
+    }
+}

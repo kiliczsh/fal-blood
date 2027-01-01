@@ -1,0 +1,192 @@
+namespace fal_cli
+
+@derive(cli.Value, Copy)
+enum OutcomeValue { Success, Error, UserError }
+
+@derive(cli.Command)
+struct RequestsArgs {
+    /// Only requests of this model; without it, all of them
+    @cli.Command(positional: true)
+    model: Option<str>
+    /// Only results that look like what these words describe
+    @cli.Command(short: "q", value_name: "WORDS", conflicts: "model since until outcome")
+    search: Option<str>
+    /// From this time: a date, a time, or how long ago, such as 7d; needs a model [default: 24h]
+    @cli.Command(value_name: "TIME")
+    since: Option<str>
+    /// Up to this time; needs a model
+    @cli.Command(value_name: "TIME")
+    until: Option<str>
+    /// Only requests that ended this way; needs a model
+    outcome: Option<OutcomeValue>
+    /// How many requests to list
+    @cli.Command(short: "n")
+    limit: u64 = 20
+    /// Print the requests as JSON, with the inputs and outputs that fal stored
+    json: bool
+}
+
+fn requests(a: RequestsArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if a.limit == 0 { fail bad_input("--limit must be at least 1") }
+    let endpoint = opt_endpoint(a.model)?
+    if endpoint is .None && (a.since is .Some(_) || a.until is .Some(_) || a.outcome is .Some(_)) {
+        fail bad_input("--since, --until and --outcome need a model")
+    }
+    let start = time_arg("--since", a.since)?
+    let end = time_arg("--until", a.until)?
+    let c = connect()?
+    let found: Vec<fal.PastRequest> = []
+    let cursor: Option<str> = .None
+    loop {
+        let limit = std.num.min(a.limit - found.len(), 100)
+        let page = match endpoint {
+            .Some(e) => c.requests(e, fal.RequestQuery {
+                start: start.clone(),
+                end: end.clone(),
+                outcome: match a.outcome {
+                    .Some(.Success) => .Some(.Success),
+                    .Some(.Error) => .Some(.Error),
+                    .Some(.UserError) => .Some(.UserError),
+                    .None => .None,
+                },
+                payloads: a.json,
+                limit,
+                cursor,
+            })?,
+            .None => c.search_requests(a.search ?? "", limit, cursor)?,
+        }
+        for r in page.requests { if found.len() < a.limit { found.push(r.clone()) } }
+        cursor = page.next.clone()
+        if cursor is .None || found.len() >= a.limit || page.requests.is_empty() { break }
+    }
+    if a.json {
+        show_json(fal.json_list([r.raw.clone() for r in found]))?
+        return EXIT_OK
+    }
+    for r in found {
+        let status = if r.status is .Some(s) { "$s" } else { "running" }
+        let took = if r.duration_s is .Some(s) { "${std.text.fmt_f64_fixed(s, 1)}s" } else { "-" }
+        say("${r.id}\t${r.started_at}\t$status\t$took\t${r.endpoint}")?
+    }
+    note("${found.len()} requests${if cursor is .Some(_) { ", and there are more" } else { "" }}")
+    EXIT_OK
+}
+
+@derive(cli.Value, Copy)
+enum PeriodValue { Hour, Day, Week, Month }
+
+@derive(cli.Command)
+struct UsageArgs {
+    /// Only this model
+    @cli.Command(positional: true)
+    model: Option<str>
+    /// From this time: a date, a time, or how long ago, such as 30d [default: 24h]
+    @cli.Command(value_name: "TIME")
+    since: Option<str>
+    /// Up to this time
+    @cli.Command(value_name: "TIME")
+    until: Option<str>
+    /// Show each period on its own, in UTC
+    by: Option<PeriodValue>
+    /// Split the costs by tags; fal has to enable tag reports for the account
+    tags: bool
+    /// Only requests with this tag, which also splits the costs; repeatable
+    @cli.Command(short: "t", value_name: "KEY=VALUE")
+    tag: Vec<str>
+    /// List what single requests cost instead
+    @cli.Command(conflicts: "by")
+    requests: bool
+    /// How many requests to list with --requests
+    @cli.Command(short: "n")
+    limit: u64 = 50
+}
+
+fn usage_text(l: fal.UsageLine) -> str {
+    "${l.endpoint}\t${std.text.fmt_f64_fixed(l.quantity, 2)} ${l.unit}\t${amount(l.cost, l.currency)}${tags_text(l.tags)}"
+}
+
+fn tags_text(tags: Vec<fal.Tag>) -> str {
+    if tags.is_empty() { "" } else { "\t${std.text.join([t.to_text() for t in tags], ",")}" }
+}
+
+/// A tag to look for. Unlike one to send, it may ask for requests without the tag.
+fn tag_filter(s: str) -> fal.Tag fails { fal.Error } {
+    let suffix = "=${fal.UNTAGGED}"
+    if s.len() > suffix.len() && s.ends_with(suffix) {
+        return fal.Tag { key: s[..s.len() - suffix.len()].clone(), value: fal.UNTAGGED.clone() }
+    }
+    fal.Tag.parse(s)?
+}
+
+fn usage(a: UsageArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if a.limit == 0 { fail bad_input("--limit must be at least 1") }
+    let q = fal.UsageQuery {
+        start: time_arg("--since", a.since)?,
+        end: time_arg("--until", a.until)?,
+        endpoint: opt_endpoint(a.model)?,
+        period: match a.by {
+            .Some(.Hour) => .Some(.Hour),
+            .Some(.Day) => .Some(.Day),
+            .Some(.Week) => .Some(.Week),
+            .Some(.Month) => .Some(.Month),
+            .None => .None,
+        },
+        tagged: a.tags,
+        tags: [tag_filter(t)? for t in a.tag],
+    }
+    let c = connect()?
+    if a.requests {
+        let page = c.charges(q, a.limit, .None)?
+        for x in page.charges { say("${x.request}\t${x.at}\t${amount(x.cost, "USD")}\t${x.endpoint}${tags_text(x.tags)}")? }
+        note("${page.charges.len()} requests${if page.next is .Some(_) { ", and there are more" } else { "" }}")
+        return EXIT_OK
+    }
+    let buckets = c.usage(q)?
+    let total = fal.total_usage(buckets)
+    if a.by is .Some(_) {
+        for b in buckets { for l in b.lines { say("${b.start}\t${usage_text(l)}")? } }
+    } else {
+        for l in total { say(usage_text(l))? }
+    }
+    // Amounts in different currencies do not add up.
+    let currencies: Vec<str> = []
+    for l in total { if !currencies.contains(l.currency) { currencies.push(l.currency.clone()) } }
+    for currency in currencies {
+        let sum = 0.0
+        for l in total { if l.currency == currency { sum = sum + l.cost } }
+        note("total ${amount(sum, currency)}")
+    }
+    if total.is_empty() { note("nothing was used in this time") }
+    EXIT_OK
+}
+
+@derive(cli.Command)
+struct DeleteArgs {
+    /// The ids of the requests
+    @cli.Command(positional: true)
+    requests: Vec<str>
+    /// Go ahead; this cannot be undone
+    yes: bool
+}
+
+fn delete(a: DeleteArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if a.requests.is_empty() { fail bad_input("name at least one request") }
+    if !a.yes {
+        fail bad_input("this deletes the input, the output and the files that the model made for good; add --yes to go ahead. Nothing was deleted")
+    }
+    let c = connect()?
+    let code = EXIT_OK
+    for id in a.requests {
+        for f in c.delete_payloads(id)? {
+            if f.error is .Some(why) {
+                note("fal: ${f.url} is still there: $why")
+                code = EXIT_FAILED
+            }
+        }
+        note("deleted what fal stored of $id")
+    }
+    code
+}

@@ -1,0 +1,37 @@
+namespace fal
+
+const FILE: str = "https://v3.fal.media/files/b/x/a.png"
+
+test "access is read, replaced and signed" {
+    provide {
+        http.Client.Stub(api([
+            reply(.Get, "/v1/storage/files/acl", 200, r#"{"default":"hide","rules":[{"user":"u","decision":"allow"}]}"#),
+            reply(.Put, "/v1/storage/files/acl", 200, r#"{"default":"forbid","rules":[]}"#),
+            reply(.Post, "/v1/storage/files/sign", 200, r#"{"signed_url":"https://v3.fal.media/files/b/x/a.png?identity=1"}"#),
+        ])),
+        std.sys.Clock.Test
+    } {
+        let c = Client.new("k")
+        let now = c.file_access(FILE)?
+        assert now.default == .Hide && now.rules[0].user == "u" && now.rules[0].access == .Allow
+        let set = c.set_file_access(FILE, FileAccess { default: .Forbid, rules: [AccessRule { user: "u", access: .Allow }] })?
+        assert set.rules.is_empty()
+        assert c.sign_file(FILE, 60)?.ends_with("?identity=1")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[1].url.ends_with("/v1/storage/files/acl?url=https%3A%2F%2Fv3.fal.media%2Ffiles%2Fb%2Fx%2Fa.png")
+        assert sent_text(reqs[1]) == r#"{"default":"forbid","rules":[{"user":"u","decision":"allow"}]}"#
+        assert sent_text(reqs[2]) == r#"{"expiration_seconds":60}"#
+        for bad in [0u64, MAX_SIGNED_S + 1] {
+            let r: Result<str, Error> = try c.sign_file(FILE, bad)
+            assert r is .Err(_)
+        }
+        let r: Result<str, Error> = try c.sign_file("$FILE?x=1", 60)
+        assert r is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "a file can be private from the start" {
+    assert lifecycle(.None, .None) is .None
+    assert (lifecycle(.Some(60), .Some(FileAccess { default: .Forbid })) ?? "") == r#"{"expiration_duration_seconds":60,"initial_acl":{"default":"forbid","rules":[]}}"#
+}

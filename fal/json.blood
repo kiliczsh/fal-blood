@@ -1,0 +1,145 @@
+namespace fal
+
+// Model answers have no common schema, so they stay `std.json.Value` and are read leniently.
+
+priv fn scalar_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some("$value"),
+        _ => .None,
+    }
+}
+
+/// The member as text, or `.None` when it is missing, null or not a scalar.
+priv fn opt_text(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { scalar_text(x) } else { .None }
+}
+
+priv fn text(v: std.json.Value, key: str) -> str { opt_text(v, key) ?? "" }
+
+priv fn opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+priv fn opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { x.as_f64() } else { .None }
+}
+
+priv fn truthy(v: std.json.Value, key: str) -> bool { text(v, key) == "true" }
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+priv fn members(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(x) { out.push(x.to_owned()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in members(v, key) {
+        if scalar_text(x) is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn json_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn json_list(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in values { items.push(v.clone()) }
+    std.json.Value.List { items }
+}
+
+/// Adds a string member.
+pub fn put_text(mut o: std.json.ObjectBuilder, key: str, value: str) { o.push(key, json_text(value)) }
+
+// What the code that `fal types` writes stands on.
+
+pub fn read_text(v: std.json.Value, key: str) -> Option<str> { opt_text(v, key) }
+
+pub fn read_int(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(x) { x.as_i64() } else { .None }
+}
+
+pub fn read_float(v: std.json.Value, key: str) -> Option<f64> { opt_f64(v, key) }
+
+pub fn read_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(x) { x.as_bool() } else { .None }
+}
+
+/// The member, or `.None` when it is missing or null.
+pub fn read_json(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let x = member(v, key)
+    if x.is_null() { .None } else { .Some(x) }
+}
+
+pub fn read_list(v: std.json.Value, key: str) -> Vec<std.json.Value> { members(v, key) }
+
+pub fn read_texts(v: std.json.Value, key: str) -> Vec<str> { texts(v, key) }
+
+pub fn json_int(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+pub fn json_float(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+
+pub fn json_bool(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
+
+priv fn index_of(part: str) -> Option<u64> {
+    if part.is_empty() || part.len() > 6 { return .None }
+    for b in std.bytes.of_str(part) { if b < '0' || b > '9' { return .None } }
+    try std.num.parse_u64(part)
+}
+
+/// Returns `v` with `value` at a path such as `elements.0.image_url`. Objects and lists on the
+/// way are made when they are missing, and a list grows by one item at a time. Nothing that is
+/// there already gets replaced.
+pub fn put_path(v: std.json.Value, path: str, value: std.json.Value) -> std.json.Value fails { Error } {
+    put_at(v, path.split("."), 0, value)?
+}
+
+priv fn put_at(v: std.json.Value, parts: Vec<str>, at: u64, value: std.json.Value) -> std.json.Value fails { Error } {
+    let here = std.text.join(parts.slice(0, at), ".")
+    if at == parts.len() {
+        if !v.is_null() { fail invalid("the input $here is given twice") }
+        return value.clone()
+    }
+    let part = parts[at].clone()
+    if part.is_empty() { fail invalid("'${std.text.join(parts, ".")}' is not the name of an input") }
+    let index = index_of(part)
+    if v.is_array() || (v.is_null() && at > 0 && index is .Some(_)) {
+        let .Some(i) = index else { fail invalid("$here is a list, so its items have numbers, not the name $part") }
+        let items: Vec<std.json.Value> = []
+        for n in 0..v.len() { if v.at_view(n) is .Some(x) { items.push(x.to_owned()) } }
+        if i > items.len() { fail invalid("$here has ${items.len()} items so far, so the next one is $here.${items.len()}, not $here.$i") }
+        if i == items.len() {
+            items.push(put_at(.Null, parts, at + 1, value)?)
+        } else {
+            items[i] = put_at(items[i], parts, at + 1, value)?
+        }
+        return json_list(items)
+    }
+    if !v.is_object() && !v.is_null() { fail invalid("the input $here is given twice") }
+    let out = std.json.object()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == part {
+                found = true
+                out.push(part, put_at(values[i], parts, at + 1, value)?)
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found { out.push(part, put_at(.Null, parts, at + 1, value)?) }
+    std.json.ObjectBuilder.finish(move out)
+}

@@ -1,0 +1,106 @@
+namespace fal
+
+const SLOT: str = r#"{"upload_url":"https://up.test/slot?sig=1","file_url":"https://v3.fal.media/files/a.png"}"#
+
+test "an upload sends the key to fal only" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test,
+        http.Client.Stub(api([reply(.Post, "/storage/upload/initiate", 200, SLOT), reply(.Put, "/slot", 200, "")]))
+    } {
+        std.sys.Fs.write("a.png", std.bytes.of_str("DATA"))?
+        let url = Client.new("k").upload("a.png", UploadOptions { expires_s: .Some(60) }) { _sent, _total => () }?
+        assert url == "https://v3.fal.media/files/a.png"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].url == "https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3"
+        assert sent_text(reqs[0]) == r#"{"content_type":"image/png","file_name":"a.png"}"#
+        assert (reqs[0].headers.get("x-fal-object-lifecycle") ?? "") == r#"{"expiration_duration_seconds":60}"#
+        assert reqs[0].headers.contains("authorization")
+        assert reqs[1].url == "https://up.test/slot?sig=1"
+        assert sent_text(reqs[1]) == "DATA"
+        assert (reqs[1].headers.get("content-type") ?? "") == "image/png"
+        assert !reqs[1].headers.contains("authorization")
+    }
+}
+
+test "a file that is missing or a client without a key sends nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(api([])) } {
+        let gone: Result<str, Error> = try Client.new("k").upload("nope.png", UploadOptions {}) { _sent, _total => () }
+        assert gone is .Err(_)
+        std.sys.Fs.write("a.png", std.bytes.of_str("DATA"))?
+        let anonymous: Result<str, Error> = try Client.anonymous().upload("a.png", UploadOptions {}) { _sent, _total => () }
+        assert anonymous is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a part is sent again after a temporary failure, and its etag is found in the body" {
+    provide { std.sys.Clock.Test, http.Client.Stub(api([reply(.Put, "/slot/1", 200, r#"{"etag":"e1"}"#)])) } {
+        assert send_part(extend_path("https://up.test/slot?sig=1", "/1"), [1, 2])? == "e1"
+        assert http.ClientStubCtrl.requests()[0].url == "https://up.test/slot/1?sig=1"
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(api([reply(.Put, "/slot/1", 503, "")])) } {
+        let r: Result<str, Error> = try send_part("https://up.test/slot/1", [1])
+        assert r is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+@target(os: "macos")
+test "a large file goes up in parts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fal")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("big.bin")?
+        {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, SINGLE_UPLOAD_BYTES + 5)?
+        }
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: [
+                reply(.Post, "/storage/upload/initiate-multipart", 200, SLOT),
+                reply(.Post, "/slot/complete", 200, "{}"),
+                http.StubRoute.text(.Put, http.StubMatch.Prefix { prefix: "/slot/" }, 200, r#"{"etag":"e"}"#),
+            ] }),
+            std.sys.Clock.Test
+        } {
+            let last: u64 = 0
+            let _ = Client.new("k").upload(path, UploadOptions {}) { sent, _total => last = sent }?
+            assert last == SINGLE_UPLOAD_BYTES + 5
+            let reqs = http.ClientStubCtrl.requests()
+            // Nine full parts, one of five bytes, the start and the end.
+            assert reqs.len() == 12
+            if reqs[10].body is .Bytes { data } { assert data.len() == 5 } else { assert false }
+            assert sent_text(reqs[11]).starts_with(r#"{"parts":[{"partNumber":1,"etag":"e"},{"partNumber":2,"#)
+            assert !reqs[11].headers.contains("authorization")
+        }
+    }
+}
+
+@target(os: "macos")
+test "parts that fail in a group are sent again on their own" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fal")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("big.bin")?
+        {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, SINGLE_UPLOAD_BYTES + 5)?
+        }
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: [
+                reply(.Post, "/storage/upload/initiate-multipart", 200, SLOT),
+                http.StubRoute.text(.Put, http.StubMatch.Exact { path: "/slot/2" }, 400, "no"),
+                http.StubRoute.text(.Put, http.StubMatch.Prefix { prefix: "/slot/" }, 200, r#"{"etag":"e"}"#),
+            ] }),
+            std.sys.Clock.Test
+        } {
+            let r: Result<str, Error> = try Client.new("k").upload(path, UploadOptions {}) { _sent, _total => () }
+            assert r is .Err(_)
+            // The start, four parts together, and part 2 once more.
+            let urls = [q.url.clone() for q in http.ClientStubCtrl.requests()]
+            assert urls.len() == 6 && urls[5].contains("/slot/2")
+        }
+    }
+}

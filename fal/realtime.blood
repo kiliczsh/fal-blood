@@ -1,0 +1,262 @@
+namespace fal
+
+/// How messages are written. Most models take MessagePack, also Grok Voice, although fal's guide
+/// says otherwise. Some, such as Kotoba's, take JSON; their pages say so.
+@derive(Copy, std.Eq)
+pub enum Wire { MessagePack, Json }
+
+@derive(Copy)
+pub struct RealtimeOptions {
+    pub wire: Wire = .MessagePack,
+    /// How many inputs fal keeps, 1 to 60, before it drops old ones for newer ones.
+    pub max_buffering: Option<u64> = .None,
+}
+
+/// Bytes in a message, such as an image. JSON has no place for them.
+@derive(std.Eq)
+pub struct Blob {
+    /// Where it is in the message, such as `images.0.content`. The message has null there.
+    pub at: str,
+    pub data: Vec<u8>,
+    /// The `content_type` beside it, or what the bytes look like.
+    pub mime: str,
+}
+
+/// What a realtime model sent.
+pub struct Message { pub data: std.json.Value, pub blobs: Vec<Blob> }
+
+@derive(Copy, std.Eq)
+pub enum Quiet {
+    /// Nothing came in time. The connection is still open.
+    Silent,
+    /// The model said goodbye.
+    Closed,
+}
+
+pub enum Received { Message(Message), Nothing(Quiet) }
+
+/// An open connection to a realtime model. Call [[fal.Realtime.close]] when done: a model may
+/// cost money for as long as it is connected.
+pub linear struct Realtime { priv conn: http.WsConn, priv wire: Wire }
+
+const SOCKET_SEND_NS: u64 = 30_000_000_000
+const MAX_MESSAGE_BYTES: u64 = 67_108_864
+/// A token only has to last until the connection is open.
+const TOKEN_S: u64 = 120
+
+/// The address after the host. Realtime models end in `/realtime`, which may be left out, or in
+/// something of their own that starts the same, such as `/realtime_voice`.
+priv fn realtime_path(e: Endpoint) -> str {
+    if e.parts.len() > app_len(e) && e.parts[e.parts.len() - 1].starts_with("realtime") { return e.to_text() }
+    "${e.to_text()}/realtime"
+}
+
+priv fn socket_error(e: http.WsConnError) -> Error {
+    let message = match e {
+        .Protocol(.BadUpgrade { status, .. }) => "fal did not open the WebSocket (HTTP $status)",
+        .Protocol(p) => "the WebSocket failed: $p",
+        .Transport(.Timeout {}) => "the WebSocket timed out",
+        .Transport(_) => "the WebSocket connection failed",
+    }
+    Error.Transport { message }
+}
+
+/// Gets a token that opens the realtime paths of one app for two minutes, so that the key stays
+/// out of the address. A browser can use it too.
+///
+/// This is the call of fal's own clients. The one in fal's guide, `/tokens/realtime`, refuses the
+/// body that the guide gives it.
+pub fn Client.realtime_token(c: Client, endpoint: Endpoint) -> str needs { http.Client } fails { Error } {
+    if c.key is .None { fail invalid("a realtime model needs an API key") }
+    let body = std.json.object()
+    body.push("allowed_apps", json_list([json_text(endpoint.parts[app_len(endpoint) - 1])]))
+    body.push("token_expiration", std.json.Value.from_u64(TOKEN_S))
+    let res = send(c, http.ClientRequest.post("${c.hosts.rest}/tokens/")
+        .with_json_body(std.json.ObjectBuilder.finish(move body).encode()))?
+    // The answer is the bare token. fal's clients also look for it in an object.
+    let token = res.as_str() ?? opt_text(res, "token") ?? text(res, "detail")
+    if token.is_empty() { fail Error.Decode { status: 200, message: "fal returned no token" } }
+    token
+}
+
+priv fn realtime_url(c: Client, endpoint: Endpoint, token: str, options: RealtimeOptions) -> str fails { Error } {
+    // "https" and "http" become "wss" and "ws".
+    let url = with_param("ws${c.hosts.run[4..]}/${realtime_path(endpoint)}", "fal_jwt_token", token)
+    if options.max_buffering is .Some(n) {
+        if n < 1 || n > 60 { fail invalid("max_buffering must be between 1 and 60") }
+        url = with_param(url, "max_buffering", "$n")
+    }
+    url
+}
+
+/// The address that opens a realtime model for the next two minutes, for a browser or another
+/// WebSocket client. Whoever has it can spend money on that model.
+pub fn Client.realtime_address(c: Client, endpoint: Endpoint, options: RealtimeOptions) -> str
+    needs { http.Client } fails { Error } {
+    let _ = realtime_url(c, endpoint, "", options)?
+    realtime_url(c, endpoint, c.realtime_token(endpoint)?, options)?
+}
+
+/// Connects to a realtime model. This can spend money. fal reports a refused token only with the
+/// first message, so [[fal.Realtime.receive]] may be what fails.
+pub fn Client.realtime(c: Client, endpoint: Endpoint, options: RealtimeOptions) -> Realtime
+    needs {
+        http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls
+    } fails { Error } {
+    let url = c.realtime_address(endpoint, options)?
+    let dial = http.WsDialConfig {
+        connect_timeout_ms: 90_000,
+        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES },
+    }
+    let conn = http.WsConn.connect(url, [], .None, dial) catch { e => fail socket_error(e) }
+    Realtime { conn: move conn, wire: options.wire }
+}
+
+priv fn pack(mut w: msgpack.Writer, v: std.json.Value) fails { msgpack.Error } {
+    match v {
+        .Null => w.write_nil(),
+        .Bool { value } => w.write_bool(value),
+        .Number { .. } => {
+            if v.as_i64() is .Some(n) { w.write_int64(n) }
+            else if v.as_u64() is .Some(n) { w.write_uint64(n) }
+            else { w.write_f64(v.as_f64() ?? 0.0) }
+        },
+        .Str { value } => w.write_str(value)?,
+        .List { items } => {
+            w.write_array_len(items.len().to_u32())
+            for i in 0..items.len() { pack(mut w, items[i])? }
+        },
+        .Object { keys, values } => {
+            w.write_map_len(keys.len().to_u32())
+            for i in 0..keys.len() {
+                w.write_str(keys[i])?
+                pack(mut w, values[i])?
+            }
+        },
+    }
+}
+
+/// Sends one input. Realtime models take images as `data:` URIs, not as addresses: see
+/// [[fal.data_uri]].
+pub fn Realtime.send(mut r: Realtime, input: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline = std.sys.Clock.now() + SOCKET_SEND_NS
+    match r.wire {
+        .Json => http.WsConn.send_text(mut r.conn, input.encode(), deadline) catch { e => fail socket_error(e) },
+        .MessagePack => {
+            let w = msgpack.Writer.new()
+            pack(mut w, input) catch { _ => fail invalid("the input is too large for a message") }
+            http.WsConn.send_binary(mut r.conn, w.view_of(), deadline) catch { e => fail socket_error(e) }
+        },
+    }
+}
+
+priv fn unpack(v: msgpack.Value, at: str, mime: str, mut blobs: Vec<Blob>) -> std.json.Value {
+    match v {
+        .Bool(value) => .Bool { value },
+        .Int(n) => std.json.Value.from_i64(n),
+        .Uint(n) => std.json.Value.from_u64(n),
+        .F32(x) => std.json.Value.from_f64(x.to_f64()),
+        .F64(x) => std.json.Value.from_f64(x),
+        .Str(s) => json_text(s),
+        .Bin(data) => {
+            let kind = if mime.is_empty() { std.mime.sniff(data) } else { mime }
+            blobs.push(Blob { at: at.clone(), data: data.clone(), mime: kind.clone() })
+            .Null
+        },
+        .Array(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(unpack(items[i], if at.is_empty() { "$i" } else { "$at.$i" }, "", mut blobs))
+            }
+            json_list(out)
+        },
+        .Map(entries) => {
+            let kind = ""
+            if v.get_view("content_type") is .Some(x) { if x.as_str_view() is .Some(s) { kind = s.to_owned() } }
+            let out = std.json.object()
+            for i in 0..entries.len() {
+                let key = match entries[i].key {
+                    .Str(s) => s.clone(),
+                    .Int(n) => "$n",
+                    .Uint(n) => "$n",
+                    _ => continue,
+                }
+                out.push(key, unpack(entries[i].value, if at.is_empty() { key } else { "$at.$key" }, kind, mut blobs))
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => .Null,
+    }
+}
+
+/// Reads a frame. Returns `.None` for what fal says about the connection itself.
+priv fn read_frame(frame: http.WsMessage) -> Option<Message> fails { Error } {
+    let blobs: Vec<Blob> = []
+    let data = match frame {
+        .Text(s) => std.json.Value.parse(s) catch { std.json.Bad { .. } => json_text(s) },
+        .Binary(bytes) => {
+            let v = msgpack.decode_value(bytes) catch {
+                _ => fail Error.Decode { status: 101, message: "a message is not MessagePack; the model may take JSON" }
+            }
+            unpack(v, "", "", mut blobs)
+        },
+    }
+    let kind = text(data, "type")
+    if kind == "x-fal-message" { return .None }
+    let code = text(data, "error")
+    if kind == "x-fal-error" {
+        // It only says that no input came for a while.
+        if code == "TIMEOUT" { return .None }
+        fail Error.Api { status: 400, kind: code, message: text(data, "reason"), retryable: false }
+    }
+    if text(data, "status") == "error" && !code.is_empty() {
+        let status: u16 = if code == "Unauthorized" { 401 } else { 400 }
+        fail Error.Api { status, kind: "", message: code, retryable: false }
+    }
+    .Some(Message { data, blobs })
+}
+
+/// Waits up to `timeout_ms` for the next message. The first one can take minutes, while the
+/// model starts.
+pub fn Realtime.receive(mut r: Realtime, timeout_ms: u64) -> Received
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline = std.sys.Clock.now() + std.num.min(timeout_ms, MAX_WAIT_S * 1000) * 1_000_000
+    loop {
+        let got: Result<Option<http.WsEvent>, http.WsConnError> = try http.WsConn.next_event(mut r.conn, deadline)
+        match move got {
+            .Err(e) => {
+                if e is .Transport(.Timeout {}) { return .Nothing(.Silent) }
+                fail socket_error(e)
+            },
+            .Ok(.None) => return .Nothing(.Closed),
+            .Ok(.Some(event)) => match event {
+                .Message(frame) => if read_frame(frame)? is .Some(m) { return .Message(m) },
+                .Closed(how) => {
+                    if how == http.WsClosed.Clean(http.WsClose.normal()) { return .Nothing(.Closed) }
+                    fail Error.Transport { message: "the WebSocket closed early: $how" }
+                },
+                _ => (),
+            },
+        }
+    }
+}
+
+pub fn Realtime.close(move r: Realtime)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Realtime { conn, .. } = move r
+    http.WsConn.close(move conn, http.WsClose.normal(), 2_000)
+}
+
+/// Writes bytes as a `data:` URI, with the type that the extension of `name` tells.
+pub fn data_uri(name: str, data: [u8]) -> str {
+    "data:${mime_of(name)};base64,${std.enc.base64_str(data, .Standard)}"
+}
+
+/// Saves the bytes in the folder `dir` and returns the path. It never replaces a file.
+pub fn Blob.save(b: Blob, dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let name = "${b.at.replace(".", "-")}.${extension_for(b.mime)}"
+    let path = new_path(dir, File { at: "", url: "", mime: "", name })?
+    write_new(path, b.data)?
+    path
+}

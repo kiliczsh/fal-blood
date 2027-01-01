@@ -1,0 +1,335 @@
+namespace fal_cli
+
+/// The page of `fal live`. It loads nothing from elsewhere.
+const LIVE_PAGE: str = r###"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fal live</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 22%, transparent); }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0 auto; max-width: 1100px; padding: 20px; font: 15px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+  p { margin: 4px 0 16px; }
+  .videos { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+  figure { margin: 0; }
+  figcaption { padding: 4px 0; font-size: 13px; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #111; border-radius: 6px; object-fit: contain; }
+  form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 16px 0; }
+  label { display: grid; gap: 4px; font-size: 13px; }
+  label.wide { flex: 1 1 320px; }
+  input, select, button { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+  select { background: Canvas; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  #start { background: #1f6f4a; border-color: #1f6f4a; color: #fff; }
+  #status { min-height: 1.5em; font-variant-numeric: tabular-nums; }
+  #status.bad { color: #c0392b; }
+</style>
+<h1 id="model"></h1>
+<p id="about"></p>
+<div class="videos">
+  <figure><video id="local" autoplay muted playsinline></video><figcaption>What is sent</figcaption></figure>
+  <figure><video id="remote" autoplay playsinline></video><figcaption>What the model makes</figcaption></figure>
+</div>
+<form id="form">
+  <label>Source
+    <select id="source">
+      <option value="camera">Camera</option>
+      <option value="file">Video file</option>
+      <option value="pattern">Test pattern</option>
+    </select>
+  </label>
+  <label id="filelabel" hidden>Video file <input id="file" type="file" accept="video/*"></label>
+  <label class="wide">Prompt <input id="prompt" autocomplete="off"></label>
+  <button id="start" type="submit">Start</button>
+  <button id="stop" type="button" disabled>Stop</button>
+  <button id="record" type="button" disabled>Record</button>
+</form>
+<div id="status" role="status"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+// MessagePack, as far as fal's messages need it.
+function pack(value) {
+  const out = [];
+  const num = (n, size) => { for (let i = size - 1; i >= 0; i--) out.push(Math.floor(n / 2 ** (8 * i)) % 256); };
+  const head = (n, fix, fixMax, c8, c16, c32) => {
+    if (n <= fixMax) out.push(fix + n);
+    else if (c8 && n < 256) out.push(c8, n);
+    else if (n < 65536) { out.push(c16); num(n, 2); }
+    else { out.push(c32); num(n, 4); }
+  };
+  const put = (v) => {
+    if (v === null || v === undefined) out.push(0xc0);
+    else if (typeof v === "boolean") out.push(v ? 0xc3 : 0xc2);
+    else if (typeof v === "number") {
+      if (Number.isInteger(v) && v >= 0 && v < 2 ** 32) {
+        if (v < 128) out.push(v); else { out.push(0xce); num(v, 4); }
+      } else if (Number.isInteger(v) && v < 0 && v >= -32) out.push(256 + v);
+      else { out.push(0xcb); for (const b of new Uint8Array(new Float64Array([v]).buffer).reverse()) out.push(b); }
+    } else if (typeof v === "string") {
+      const b = new TextEncoder().encode(v);
+      head(b.length, 0xa0, 31, 0xd9, 0xda, 0xdb);
+      for (const x of b) out.push(x);
+    } else if (Array.isArray(v)) { head(v.length, 0x90, 15, 0, 0xdc, 0xdd); v.forEach(put); }
+    else {
+      const keys = Object.keys(v).filter((k) => v[k] !== undefined);
+      head(keys.length, 0x80, 15, 0, 0xde, 0xdf);
+      for (const k of keys) { put(k); put(v[k]); }
+    }
+  };
+  put(value);
+  return new Uint8Array(out);
+}
+
+function unpack(bytes) {
+  const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const num = (size) => { let n = 0; for (let i = 0; i < size; i++) n = n * 256 + d.getUint8(at++); return n; };
+  const raw = (n) => { if (at + n > bytes.length) throw new Error("a message is cut short"); at += n; return bytes.slice(at - n, at); };
+  const str = (n) => new TextDecoder().decode(raw(n));
+  const list = (n) => { const o = []; for (let i = 0; i < n; i++) o.push(get()); return o; };
+  const map = (n) => { const o = Object.create(null); for (let i = 0; i < n; i++) { const k = get(); o[k] = get(); } return o; };
+  const get = () => {
+    const c = d.getUint8(at++);
+    if (c < 0x80) return c;
+    if (c < 0x90) return map(c & 15);
+    if (c < 0xa0) return list(c & 15);
+    if (c < 0xc0) return str(c & 31);
+    if (c >= 0xe0) return c - 256;
+    switch (c) {
+      case 0xc0: return null;
+      case 0xc2: return false;
+      case 0xc3: return true;
+      case 0xc4: return raw(num(1));
+      case 0xc5: return raw(num(2));
+      case 0xc6: return raw(num(4));
+      case 0xca: at += 4; return d.getFloat32(at - 4);
+      case 0xcb: at += 8; return d.getFloat64(at - 8);
+      case 0xcc: return num(1);
+      case 0xcd: return num(2);
+      case 0xce: return num(4);
+      case 0xcf: return num(8);
+      case 0xd0: at += 1; return d.getInt8(at - 1);
+      case 0xd1: at += 2; return d.getInt16(at - 2);
+      case 0xd2: at += 4; return d.getInt32(at - 4);
+      case 0xd3: at += 8; return Number(d.getBigInt64(at - 8));
+      case 0xd9: return str(num(1));
+      case 0xda: return str(num(2));
+      case 0xdb: return str(num(4));
+      case 0xdc: return list(num(2));
+      case 0xdd: return list(num(4));
+      case 0xde: return map(num(2));
+      case 0xdf: return map(num(4));
+      default: throw new Error("a message has a type this page does not know");
+    }
+  };
+  return get();
+}
+
+let config = null;
+let session = null;
+
+function say(text, bad) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+
+async function openSource() {
+  const kind = $("source").value;
+  if (kind === "camera") return navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: 25 } });
+  if (kind === "file") {
+    const file = $("file").files[0];
+    if (!file) throw new Error("choose a video file first");
+    const video = document.createElement("video");
+    video.muted = true; video.loop = true; video.playsInline = true;
+    video.src = URL.createObjectURL(file);
+    await video.play();
+    const capture = video.captureStream || video.mozCaptureStream;
+    if (!capture) throw new Error("this browser cannot send a video file; use Chrome, Edge or Firefox, or the camera");
+    const stream = new MediaStream(capture.call(video).getVideoTracks());
+    stream.release = () => { video.pause(); URL.revokeObjectURL(video.src); };
+    return stream;
+  }
+  const canvas = Object.assign(document.createElement("canvas"), { width: 1280, height: 720 });
+  const g = canvas.getContext("2d");
+  const draw = () => {
+    const t = performance.now() / 1000;
+    g.fillStyle = "#dfe7ee"; g.fillRect(0, 0, 1280, 720);
+    g.fillStyle = "#35648f"; g.fillRect(0, 520, 1280, 200);
+    g.fillStyle = "#c8553d"; g.beginPath(); g.arc(640 + 380 * Math.cos(t), 330 + 110 * Math.sin(2 * t), 90, 0, 7); g.fill();
+  };
+  draw();
+  const timer = setInterval(draw, 40);
+  const stream = canvas.captureStream(25);
+  stream.release = () => clearInterval(timer);
+  return stream;
+}
+
+function stop(reason, bad) {
+  const s = session;
+  if (!s) return;
+  session = null;
+  clearInterval(s.clock); clearTimeout(s.grace); clearTimeout(s.patience);
+  if (s.recorder && s.recorder.state !== "inactive") s.recorder.stop();
+  if (s.socket) { s.socket.onclose = s.socket.onmessage = s.socket.onerror = null; s.socket.close(1000); }
+  if (s.peer) { s.peer.onconnectionstatechange = null; s.peer.close(); }
+  if (s.media) { s.media.getTracks().forEach((t) => t.stop()); if (s.media.release) s.media.release(); }
+  $("local").srcObject = null;
+  $("start").disabled = false; $("stop").disabled = true; $("record").disabled = true; $("record").textContent = "Record";
+  const time = s.since ? ` It ran for ${seconds(s)} seconds.` : "";
+  say(reason + time, bad);
+}
+
+const seconds = (s) => Math.round((performance.now() - s.since) / 1000);
+
+async function negotiate(s, servers) {
+  if (s.peer || session !== s) return;
+  clearTimeout(s.grace);
+  const peer = s.peer = new RTCPeerConnection({ iceServers: servers || [{ urls: "stun:stun.l.google.com:19302" }] });
+  s.media.getTracks().forEach((t) => peer.addTrack(t, s.media));
+  peer.ontrack = (e) => {
+    $("remote").srcObject = s.output = e.streams[0] || new MediaStream([e.track]);
+    $("record").disabled = !window.MediaRecorder;
+  };
+  peer.onicecandidate = (e) => {
+    if (!e.candidate) return;
+    const { candidate, sdpMid, sdpMLineIndex } = e.candidate;
+    s.send({ type: "icecandidate", candidate: { candidate, sdpMid, sdpMLineIndex } });
+  };
+  peer.onconnectionstatechange = () => {
+    if (peer.connectionState === "failed") stop("The video connection failed.", true);
+  };
+  const offer = await peer.createOffer();
+  await peer.setLocalDescription(offer);
+  s.send({ type: "offer", sdp: offer.sdp });
+}
+
+async function receive(s, m) {
+  const servers = m.iceServers || m.ice_servers || m.iceservers;
+  if (m.type === "x-fal-message" || (m.type === "x-fal-error" && m.error === "TIMEOUT")) return;
+  if (m.type === "x-fal-error" || m.status === "error" || m.type === "error") {
+    const why = m.reason || (m.error && m.error.message) || m.error || m.message || "no reason given";
+    return stop(`The model reported an error: ${typeof why === "string" ? why : JSON.stringify(why)}`, true);
+  }
+  switch (String(m.type || "").toLowerCase()) {
+    case "ready":
+      if (servers) await negotiate(s, servers);
+      else s.grace = setTimeout(() => negotiate(s).catch((e) => stop(e.message, true)), 1000);
+      break;
+    case "iceservers": await negotiate(s, servers); break;
+    case "answer":
+      if (!s.peer || !m.sdp || s.answered) return;
+      s.answered = true;
+      await s.peer.setRemoteDescription({ type: "answer", sdp: m.sdp });
+      s.remoteReady = true;
+      clearTimeout(s.patience);
+      for (const c of s.waiting.splice(0)) await s.peer.addIceCandidate(c);
+      break;
+    case "icecandidate":
+      if (!m.candidate) return;
+      if (s.remoteReady) await s.peer.addIceCandidate(m.candidate); else s.waiting.push(m.candidate);
+      break;
+  }
+}
+
+async function ask(path, method) {
+  const res = await fetch(path, { method, headers: { "x-fal-live": "1" }, cache: "no-store" });
+  if (!res.ok) throw new Error(await res.text() || "fal live does not answer");
+  return res.json();
+}
+
+async function start() {
+  if (session) return;
+  const s = session = { waiting: [] };
+  $("start").disabled = true; $("stop").disabled = false;
+  say("Opening the source...");
+  try {
+    const media = await openSource();
+    if (session !== s) { media.getTracks().forEach((t) => t.stop()); if (media.release) media.release(); return; }
+    s.media = media;
+    $("local").srcObject = media;
+    say("Connecting...");
+    const { url } = await ask("token", "POST");
+    if (session !== s) return;
+    const socket = s.socket = new WebSocket(url);
+    socket.binaryType = "arraybuffer";
+    s.send = (m) => { if (socket.readyState === 1) socket.send(pack(m)); };
+    // The model costs money from here on.
+    socket.onopen = () => {
+      s.since = performance.now();
+      s.clock = setInterval(() => tick(s), 1000);
+      s.send({ ...config.input, prompt: $("prompt").value || undefined });
+    };
+    socket.onmessage = (e) => {
+      // One after the other, because an answer must be in place before what follows it.
+      s.queue = (s.queue || Promise.resolve()).then(() => session === s &&
+        receive(s, typeof e.data === "string" ? JSON.parse(e.data) : unpack(new Uint8Array(e.data))))
+        .catch((err) => { if (session === s) stop(err.message, true); });
+    };
+    socket.onerror = () => stop("The connection to fal failed.", true);
+    socket.onclose = (e) => stop(e.code === 1000 ? "The model ended the session." : `fal closed the connection. ${e.reason}`, e.code !== 1000);
+    s.patience = setTimeout(() => stop("The model did not answer in 90 seconds.", true), 90000);
+  } catch (e) {
+    if (session === s) stop(e.message || String(e), true);
+  }
+}
+
+let missed = 0;
+async function tick(s) {
+  const t = seconds(s);
+  const cost = config.price === null ? "" : `, about ${(t * config.price).toFixed(2)} ${config.currency}`;
+  const left = config.max_seconds - t;
+  say(`${s.output ? "Live" : "Connecting"}: ${t} s${cost}. Stops in ${Math.max(left, 0)} s.`);
+  if (left <= 0) return stop("The time limit was reached.");
+  // Without the command there is nobody left to stop a forgotten tab.
+  try { await ask("config", "GET"); missed = 0; }
+  catch { if (++missed >= 2 && session === s) stop("fal live has ended, so the session was closed.", true); }
+}
+
+function record() {
+  const s = session;
+  if (!s || !s.output) return;
+  if (s.recorder && s.recorder.state !== "inactive") { s.recorder.stop(); return; }
+  const parts = [];
+  const r = s.recorder = new MediaRecorder(s.output);
+  r.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  r.onstop = () => {
+    const type = r.mimeType || "video/webm";
+    const a = Object.assign(document.createElement("a"), {
+      href: URL.createObjectURL(new Blob(parts, { type })),
+      download: `fal-live.${type.includes("mp4") ? "mp4" : "webm"}`,
+    });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    $("record").textContent = "Record";
+  };
+  r.start(1000);
+  $("record").textContent = "Stop recording";
+}
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (!session) start();
+  else if (session.send) session.send({ prompt: $("prompt").value });
+});
+// Enter in the prompt changes a running session, although Start is disabled then.
+$("prompt").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && session && session.send) { e.preventDefault(); session.send({ prompt: $("prompt").value }); }
+});
+$("source").addEventListener("change", () => { $("filelabel").hidden = $("source").value !== "file"; });
+$("stop").addEventListener("click", () => stop("Stopped."));
+$("record").addEventListener("click", record);
+addEventListener("pagehide", () => stop("Stopped."));
+
+ask("config", "GET").then((c) => {
+  config = c;
+  $("model").textContent = c.model;
+  const price = c.price === null ? "This spends money while it runs" : `This costs ${c.price} ${c.currency} per ${c.unit}`;
+  $("about").textContent = `${price}, and stops by itself after ${c.max_seconds} seconds. While it runs, press Enter in the prompt to change it.`;
+  $("prompt").value = c.input.prompt || "";
+}).catch((e) => { $("start").disabled = true; say(e.message, true); });
+</script>
+</html>
+"###

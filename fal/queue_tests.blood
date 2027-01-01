@@ -1,0 +1,111 @@
+namespace fal
+
+test "submit sends the key, the input and the options" {
+    provide { http.Client.Stub(api([reply(.Post, "/fal-ai/flux/schnell", 200, r#"{"status":"IN_QUEUE","request_id":"r-1"}"#)])) } {
+        let r = Client.new("secret").submit(schnell()?, hi(), SubmitOptions {
+            call: CallOptions {
+                start_timeout_s: .Some(30.0), runner_hint: .Some("h"), expires_s: .Some(60), store_io: .Some(false),
+                allow_fallback: false,
+            },
+            priority: .Low,
+            webhook: .Some("https://x.test/hook?a=1&b=2"),
+            max_queue_length: .Some(5),
+            retry: false,
+        })?
+        assert r == request()?
+        let q = http.ClientStubCtrl.requests()[0]
+        assert q.url == "https://queue.fal.run/fal-ai/flux/schnell?fal_webhook=https%3A%2F%2Fx.test%2Fhook%3Fa%3D1%26b%3D2&fal_max_queue_length=5"
+        assert sent_text(q) == r#"{"prompt":"hi"}"#
+        assert (q.headers.get("authorization") ?? "") == "Key secret"
+        assert (q.headers.get("x-fal-request-start-timeout") ?? "").starts_with("30")
+        assert (q.headers.get("x-fal-runner-hint") ?? "") == "h"
+        assert (q.headers.get("x-fal-object-lifecycle-preference") ?? "") == r#"{"expiration_duration_seconds":60}"#
+        assert (q.headers.get("x-fal-store-io") ?? "") == "0"
+        assert (q.headers.get("x-app-fal-disable-fallback") ?? "") == "true"
+        assert (q.headers.get("x-fal-queue-priority") ?? "") == "low"
+        assert (q.headers.get("x-fal-no-retry") ?? "") == "1"
+    }
+}
+
+test "submit sends nothing extra by default and is never repeated" {
+    provide { http.Client.Stub(api([reply(.Post, "/fal-ai/flux/schnell", 503, r#"{"detail":"busy"}"#)])) } {
+        let r: Result<Request, Error> = try Client.new("k").submit(schnell()?, hi(), SubmitOptions {})
+        assert r is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1
+        for h in http.ClientStubCtrl.requests()[0].headers.entries() { assert !h.name.starts_with("x-") }
+    }
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let r: Result<Request, Error> = try Client.new("k").submit(schnell()?, hi(), SubmitOptions {})
+        if r is .Err(e) { assert e is .Transport { .. } } else { assert false }
+        assert http.ClientStubCtrl.request_count() == 1
+        let list: Result<Request, Error> = try Client.new("k").submit(schnell()?, json("[1]")?, SubmitOptions {})
+        assert list is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a status is read whole" {
+    let s = read_status(json(r#"{"status":"IN_QUEUE","request_id":"r","queue_position":3,"logs":null,"metrics":{}}"#)?)?
+    assert s.state == .Queued && s.describe() == "queued, 3 ahead" && !s.is_done()
+    let d = read_status(json(r#"{"status":"COMPLETED","request_id":"r","logs":[{"message":"m","timestamp":"t","labels":{"level":"INFO"}}],"metrics":{"inference_time":1.5}}"#)?)?
+    assert d.succeeded() && (d.inference_s ?? 0.0) == 1.5
+    assert d.logs[0].message == "m" && d.logs[0].level == "INFO"
+    let f = read_status(json(r#"{"status":"COMPLETED","request_id":"r","error":"boom","error_type":"runner_server_error"}"#)?)?
+    assert f.is_done() && !f.succeeded() && f.error_kind == "runner_server_error"
+    let odd: Result<Status, Error> = try read_status(json(r#"{"status":"LOST"}"#)?)
+    assert odd is .Err(_)
+}
+
+test "wait polls until the time is up and then names the request" {
+    provide {
+        http.Client.Stub(api([reply(.Get, "$FLUX/status", 202, r#"{"status":"IN_PROGRESS","request_id":"r-1"}"#)])),
+        std.sys.Clock.Test
+    } {
+        let seen: u64 = 0
+        let r: Result<Status, Error> = try Client.new("k").wait(request()?, WaitOptions { timeout_s: 9, interval_ms: 3000, logs: true }) { _s => seen = seen + 1 }
+        if r is .Err(e) { assert e == Error.WaitTimeout { request: "r-1", status: "running" } } else { assert false }
+        assert seen == 4
+        assert http.ClientStubCtrl.requests()[0].url == "https://queue.fal.run/fal-ai/flux/requests/r-1/status?logs=1"
+    }
+}
+
+test "a lost poll is repeated, a refused one is not" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Clock.Test } {
+        let r: Result<Status, Error> = try Client.new("k").status(request()?, false)
+        if r is .Err(e) { assert e is .Transport { .. } } else { assert false }
+        assert http.ClientStubCtrl.request_count() == 4
+        // It slept 1, 2 and 4 seconds.
+        assert std.sys.Clock.Test.reading() == 7_000_000_000
+    }
+    provide { http.Client.Stub(api([reply(.Get, "$FLUX/status", 404, r#"{"status":"NOT_FOUND"}"#)])), std.sys.Clock.Test } {
+        let r: Result<Status, Error> = try Client.new("k").status(request()?, false)
+        if r is .Err(e) { assert e.describe().contains("NOT_FOUND") } else { assert false }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "subscribe returns the output, and a failed model its reason" {
+    let submitted = reply(.Post, "/fal-ai/flux/schnell", 200, r#"{"request_id":"r-1"}"#)
+    let done = reply(.Get, "$FLUX/status", 200, r#"{"status":"COMPLETED","request_id":"r-1"}"#)
+    provide { http.Client.Stub(api([submitted.clone(), done.clone(), reply(.Get, FLUX, 200, r#"{"seed":1}"#)])), std.sys.Clock.Test } {
+        let out = Client.new("k").subscribe(schnell()?, hi(), SubmitOptions {}, WaitOptions {})?
+        assert out.encode() == r#"{"seed":1}"#
+    }
+    provide { http.Client.Stub(api([submitted.clone(), done.clone(), reply(.Get, FLUX, 500, r#"{"detail":"boom"}"#)])), std.sys.Clock.Test } {
+        let r: Result<std.json.Value, Error> = try Client.new("k").subscribe(schnell()?, hi(), SubmitOptions {}, WaitOptions {})
+        if r is .Err(e) { assert e is .Api { .. } } else { assert false }
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "cancel tells its outcomes apart" {
+    for (status, word, want) in [(200u16, "OK", Cancelled.Removed), (202u16, "CANCELLATION_REQUESTED", Cancelled.Requested), (400u16, "ALREADY_COMPLETED", Cancelled.AlreadyDone)] {
+        provide { http.Client.Stub(api([reply(.Put, "$FLUX/cancel", status, "{\"status\":\"$word\"}")])) } {
+            assert Client.new("k").cancel(request()?)? == want
+        }
+    }
+    provide { http.Client.Stub(api([reply(.Put, "$FLUX/cancel", 401, r#"{"detail":"no"}"#)])) } {
+        let r: Result<Cancelled, Error> = try Client.new("k").cancel(request()?)
+        if r is .Err(e) { assert e is .Api { .. } } else { assert false }
+    }
+}

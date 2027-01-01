@@ -1,0 +1,12 @@
+namespace examples
+
+test "a typed model sends and reads plain JSON" {
+    let input = FluxSchnellInput {
+        prompt: "hi",
+        image_size: .Some(.Custom(FluxSchnellInputImageSizeCustom { width: .Some(64), height: .Some(32) })),
+        output_format: .Some(.Other("webp")),
+    }
+    assert input.to_json().encode() == r#"{"prompt":"hi","image_size":{"width":64,"height":32},"output_format":"webp"}"#
+    let out = FluxSchnellOutput.read(std.json.Value.parse(r#"{"images":[{"url":"https://x.test/a.png","width":64}],"seed":7}"#)?)
+    assert (out.images[0].url ?? "") == "https://x.test/a.png" && out.images[0].height is .None && (out.seed ?? 0) == 7
+}

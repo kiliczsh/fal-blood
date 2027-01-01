@@ -1,0 +1,216 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct RunArgs {
+    /// The model, such as fal-ai/flux/schnell
+    @cli.Command(positional: true)
+    model: str
+    /// The prompt; short for -i prompt=TEXT
+    @cli.Command(short: "p")
+    prompt: Option<str>
+    /// An input: KEY=TEXT, or KEY:=JSON for a number, boolean or list; a.b reaches into an object and a.0 into a list; repeatable
+    @cli.Command(short: "i", value_name: "KEY=VALUE")
+    input: Vec<str>
+    /// A local file to upload for an input; repeatable
+    @cli.Command(short: "f", value_name: "KEY=PATH")
+    file: Vec<str>
+    /// The whole input as JSON, @FILE or - for standard input
+    @cli.Command(value_name: "JSON")
+    input_json: Option<str>
+    /// Send the input without comparing it with the schema of the model first
+    no_check: bool
+    /// Save the files of the output in this folder
+    @cli.Command(short: "o", value_name: "DIR")
+    output: Option<str>
+    /// Print each event of a model that streams, as a line of JSON
+    @cli.Command(short: "s", conflicts: "output json logs timeout low_priority no_retry start_timeout expires private no_store no_fallback hint")
+    stream: bool
+    /// Skip the queue, for models that take a few seconds; a lost connection loses the output
+    @cli.Command(short: "d", conflicts: "stream logs timeout low_priority no_retry")
+    direct: bool
+    /// Show the log lines of the model; fal shows them only to its owner
+    logs: bool
+    /// Run when nothing else waits
+    low_priority: bool
+    /// Do not let fal repeat the request when a runner fails
+    no_retry: bool
+    /// Give up when the model does not start within this many seconds
+    @cli.Command(value_name: "SECONDS")
+    start_timeout: Option<u64>
+    /// Seconds to wait for the output; the request goes on after that
+    timeout: u64 = 600
+    /// Delete the files the model makes after this many seconds
+    @cli.Command(value_name: "SECONDS")
+    expires: Option<u64>
+    /// Let nobody else open the files the model makes; fal otherwise opens them to everyone with the address
+    private: bool
+    /// A label for cost reports, such as team=design; repeatable
+    @cli.Command(short: "t", value_name: "KEY=VALUE")
+    tag: Vec<str>
+    /// Keep the input and output out of the request history
+    no_store: bool
+    /// Fail instead of letting another model take over when this one is down
+    no_fallback: bool
+    /// Calls with the same hint go to the same runner when they can
+    @cli.Command(value_name: "TEXT")
+    hint: Option<str>
+    /// Print the whole output as JSON
+    json: bool
+}
+
+fn run(a: RunArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let endpoint = fal.Endpoint.parse(a.model)?
+    let call = call_options(CallArgs {
+        start_timeout: a.start_timeout, expires: a.expires, private: a.private, no_store: a.no_store, no_fallback: a.no_fallback,
+        hint: a.hint.clone(), tag: a.tag.clone(),
+    })?
+    let c = connect()?
+    let given = Inputs { prompt: a.prompt.clone(), input: a.input.clone(), file: a.file.clone(), json: a.input_json.clone() }
+    let input = prepare(c, endpoint, build_input(given)?, a.file, !a.no_check)?
+    if a.stream {
+        c.stream(endpoint, input, call) { event => say(event.encode())? } catch { e => fail may_have_run(e) }
+        return EXIT_OK
+    }
+    if a.direct {
+        let output = c.run(endpoint, input, call) catch { e => fail may_have_run(e) }
+        return show_output(c, output, a.json, a.output)?
+    }
+    let r = c.submit(endpoint, input, fal.SubmitOptions {
+        call,
+        priority: if a.low_priority { .Low } else { .Normal },
+        retry: !a.no_retry,
+    }) catch { e => fail may_have_run(e) }
+    note("request ${r.id}")
+    note("Ctrl-C ends only the wait; to stop the request: fal cancel ${endpoint.to_text()} ${r.id}")
+    follow(c, r, fal.WaitOptions { timeout_s: a.timeout, logs: a.logs }, true)?
+    show_output(c, c.result(r)?, a.json, a.output)?
+}
+
+/// Warns when a call that starts a model broke off, because running it again could cost twice.
+fn may_have_run(e: fal.Error) -> fal.Error needs { std.sys.Stdio } {
+    if e is .Transport { .. } { note("fal: the model may have started all the same, and may be charged") }
+    e.clone()
+}
+
+fn private_access(private: bool) -> Option<fal.FileAccess> {
+    if private { .Some(fal.FileAccess { default: .Forbid }) } else { .None }
+}
+
+/// What `run` and `submit` both tell fal about a call.
+struct CallArgs {
+    start_timeout: Option<u64>,
+    expires: Option<u64>,
+    private: bool,
+    no_store: bool,
+    no_fallback: bool,
+    hint: Option<str>,
+    tag: Vec<str>,
+}
+
+fn call_options(a: CallArgs) -> fal.CallOptions fails { fal.Error } {
+    if a.start_timeout is .Some(s) { if s == 0 { fail bad_input("--start-timeout must be at least 1") } }
+    if a.expires is .Some(s) { if s == 0 { fail bad_input("--expires must be at least 1") } }
+    fal.CallOptions {
+        start_timeout_s: if a.start_timeout is .Some(s) { .Some(s.to_f64()) } else { .None },
+        runner_hint: a.hint.clone(),
+        expires_s: a.expires,
+        access: private_access(a.private),
+        store_io: if a.no_store { .Some(false) } else { .None },
+        allow_fallback: !a.no_fallback,
+        tags: [fal.Tag.parse(t)? for t in a.tag],
+    }
+}
+
+/// Waits for a request and tells each change of its state. When the wait ends early, it says how
+/// to go on if the request was just submitted, because submitting again would cost again.
+fn follow(c: fal.Client, r: fal.Request, options: fal.WaitOptions, submitted: bool) -> fal.Status
+    needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { fal.Error } {
+    let last = ""
+    let lines: u64 = 0
+    c.wait(r, options) { s =>
+        let now = s.describe()
+        if now != last && !s.is_done() { note(now) }
+        last = now
+        for i in lines..std.num.max(s.logs.len(), lines) { note("| ${s.logs[i].message}") }
+        lines = std.num.max(s.logs.len(), lines)
+    } catch {
+        e => {
+            if submitted || e is .WaitTimeout { .. } {
+                note("fal: the request goes on; do not run it again")
+                note("fal: see it with 'fal status ${r.endpoint.to_text()} ${r.id}'")
+            }
+            fail e
+        },
+    }
+}
+
+@derive(cli.Command)
+struct SubmitArgs {
+    /// The model, such as fal-ai/flux/schnell
+    @cli.Command(positional: true)
+    model: str
+    /// The prompt; short for -i prompt=TEXT
+    @cli.Command(short: "p")
+    prompt: Option<str>
+    /// An input: KEY=TEXT, or KEY:=JSON for a number, boolean or list; a.b reaches into an object and a.0 into a list; repeatable
+    @cli.Command(short: "i", value_name: "KEY=VALUE")
+    input: Vec<str>
+    /// A local file to upload for an input; repeatable
+    @cli.Command(short: "f", value_name: "KEY=PATH")
+    file: Vec<str>
+    /// The whole input as JSON, @FILE or - for standard input
+    @cli.Command(value_name: "JSON")
+    input_json: Option<str>
+    /// Send the input without comparing it with the schema of the model first
+    no_check: bool
+    /// Where fal posts the result
+    @cli.Command(value_name: "URL")
+    webhook: Option<str>
+    /// Run when nothing else waits
+    low_priority: bool
+    /// Refuse the request when this many already wait
+    @cli.Command(value_name: "COUNT")
+    max_queue: Option<u64>
+    /// Do not let fal repeat the request when a runner fails
+    no_retry: bool
+    /// Give up when the model does not start within this many seconds
+    @cli.Command(value_name: "SECONDS")
+    start_timeout: Option<u64>
+    /// Delete the files the model makes after this many seconds
+    @cli.Command(value_name: "SECONDS")
+    expires: Option<u64>
+    /// Let nobody else open the files the model makes; fal otherwise opens them to everyone with the address
+    private: bool
+    /// A label for cost reports, such as team=design; repeatable
+    @cli.Command(short: "t", value_name: "KEY=VALUE")
+    tag: Vec<str>
+    /// Keep the input and output out of the request history
+    no_store: bool
+    /// Fail instead of letting another model take over when this one is down
+    no_fallback: bool
+    /// Calls with the same hint go to the same runner when they can
+    @cli.Command(value_name: "TEXT")
+    hint: Option<str>
+}
+
+fn submit(a: SubmitArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let endpoint = fal.Endpoint.parse(a.model)?
+    let call = call_options(CallArgs {
+        start_timeout: a.start_timeout, expires: a.expires, private: a.private, no_store: a.no_store, no_fallback: a.no_fallback,
+        hint: a.hint.clone(), tag: a.tag.clone(),
+    })?
+    let c = connect()?
+    let given = Inputs { prompt: a.prompt.clone(), input: a.input.clone(), file: a.file.clone(), json: a.input_json.clone() }
+    let input = prepare(c, endpoint, build_input(given)?, a.file, !a.no_check)?
+    let r = c.submit(endpoint, input, fal.SubmitOptions {
+        call,
+        priority: if a.low_priority { .Low } else { .Normal },
+        webhook: a.webhook.clone(),
+        max_queue_length: a.max_queue,
+        retry: !a.no_retry,
+    }) catch { e => fail may_have_run(e) }
+    say(r.id)?
+    EXIT_OK
+}

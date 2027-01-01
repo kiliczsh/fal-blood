@@ -1,0 +1,66 @@
+namespace fal
+
+fn packed(s: str) -> Vec<u8> fails { std.json.Bad, msgpack.Error } {
+    let w = msgpack.Writer.new()
+    pack(mut w, json(s)?)?
+    msgpack.Writer.finish(move w)
+}
+
+test "a message survives MessagePack" {
+    let s = r#"{"a":[1,-2,0.5,true,null],"b":{"c":"ç"},"big":18446744073709551615}"#
+    if read_frame(.Binary(packed(s)?))? is .Some(m) { assert m.data.encode() == s && m.blobs.is_empty() } else { assert false }
+    // {"a":1}, byte for byte.
+    assert packed(r#"{"a":1}"#)? == [0x81u8, 0xA1, 0x61, 0x01]
+}
+
+test "bytes in a message become blobs" {
+    let w = msgpack.Writer.new()
+    w.write_map_len(1)
+    w.write_str("images")?
+    w.write_array_len(1)
+    w.write_map_len(2)
+    w.write_str("content")?
+    w.write_bin([1, 2, 3])?
+    w.write_str("content_type")?
+    w.write_str("image/jpeg")?
+    let .Some(m) = read_frame(.Binary(msgpack.Writer.finish(move w)))? else { assert false; return }
+    assert m.data.encode() == r#"{"images":[{"content":null,"content_type":"image/jpeg"}]}"#
+    assert m.blobs[0] == Blob { at: "images.0.content", data: [1, 2, 3], mime: "image/jpeg" }
+    provide { std.sys.MemFs } {
+        assert m.blobs[0].save("out")? == "out/images-0-content.jpg"
+        assert m.blobs[0].save("out")? == "out/images-0-content-1.jpg"
+    }
+}
+
+test "what fal says about the connection is told apart" {
+    assert read_frame(.Text(r#"{"type":"x-fal-message","x":1}"#))? is .None
+    assert read_frame(.Text(r#"{"type":"x-fal-error","error":"TIMEOUT"}"#))? is .None
+    // This is what fal really sends without a valid token.
+    let refused: Result<Option<Message>, Error> = try read_frame(.Text(r#"{"status": "error", "error": "Unauthorized"}"#))
+    if refused is .Err(e) { assert e == Error.Api { status: 401, kind: "", message: "Unauthorized", retryable: false } } else { assert false }
+    let failed: Result<Option<Message>, Error> = try read_frame(.Text(r#"{"type":"x-fal-error","error":"BAD","reason":"why"}"#))
+    if failed is .Err(e) { assert e.describe().contains("why") } else { assert false }
+    // An error of the provider behind the model is an event like any other.
+    assert read_frame(.Text(r#"{"type":"error","error":{"message":"m"}}"#))? is .Some(_)
+}
+
+test "the address holds a token instead of the key" {
+    let c = Client.new("secret")
+    let e = Endpoint.parse("fal-ai/flux-2/klein")?
+    assert realtime_url(c, e, "t+1", RealtimeOptions { max_buffering: .Some(2) })? == "wss://fal.run/fal-ai/flux-2/klein/realtime?fal_jwt_token=t%2B1&max_buffering=2"
+    assert realtime_path(Endpoint.parse("xai/grok-voice/realtime")?) == "xai/grok-voice/realtime"
+    assert realtime_path(Endpoint.parse("k/sts/v1/realtime_voice")?) == "k/sts/v1/realtime_voice"
+    let r: Result<str, Error> = try realtime_url(c, e, "t", RealtimeOptions { max_buffering: .Some(61) })
+    assert r is .Err(_)
+    for answer in ["\"t\"", r#"{"token":"t"}"#, r#"{"detail":"t"}"#] {
+        provide { http.Client.Stub(api([reply(.Post, "/tokens/", 200, answer)])) } {
+            assert c.realtime_token(e)? == "t"
+            assert sent_text(http.ClientStubCtrl.requests()[0]) == r#"{"allowed_apps":["flux-2"],"token_expiration":120}"#
+        }
+    }
+}
+
+test "a realtime schema is found by its name" {
+    let s = read_schema(json(r#"{"info":{"x-fal-metadata":{"endpointId":"fal-ai/flux-2/klein/realtime"}},"paths":{},"components":{"schemas":{"QueueStatus":{"properties":{"status":{"type":"string"}}},"Flux2KleinRealtimeInput":{"properties":{"prompt":{"type":"string"}}},"Flux2KleinRealtimeOutput":{"properties":{"seed":{"type":"integer"}}}}}}"#)?)
+    assert !s.queued && s.input[0].name == "prompt" && s.output[0].name == "seed"
+}

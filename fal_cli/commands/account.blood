@@ -1,0 +1,34 @@
+namespace fal_cli
+
+fn ask_secretly(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { fal.Error } {
+    try { std.sys.Tty.prompt_no_echo(prompt, 4096)?.to_str()? } catch {
+        _ => fail fal.Error.Invalid { message: "could not read the key; run 'fal login' in a terminal" }
+    }
+}
+
+/// Checks the key with a free call and saves it only if fal takes it.
+fn login(key: str) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let k = key.trim()
+    if k.is_empty() { fail fal.Error.Invalid { message: "the API key is empty; nothing was saved" } }
+    let who = fal.Client.new(k).account()?
+    let path = save_credentials(Credentials { api_key: k })?
+    note("fal accepted the key of ${who.username}. Saved to $path")
+    if std.sys.Env.var_non_empty("FAL_KEY") is .Some(_) { note("FAL_KEY is set too, and it wins over the saved key") }
+    EXIT_OK
+}
+
+/// Shows which key is in use and the account behind it. The call is free.
+fn account() -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    let .Some(found) = find_key()? else { fail no_key() }
+    let a = fal.Client.new(found.0).account()?
+    let source = match found.1 {
+        .Environment => "from FAL_KEY",
+        .Saved => "saved by fal login",
+    }
+    say("key      ${masked(found.0)} ($source)")?
+    say("account  ${a.username}")?
+    say("credits  ${if a.balance is .Some(x) { amount(x, a.currency) } else { "not shown to this key" }}")?
+    EXIT_OK
+}

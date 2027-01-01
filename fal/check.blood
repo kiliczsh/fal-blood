@@ -1,0 +1,272 @@
+namespace fal
+
+/// Something in an input that the model would refuse or ignore.
+@derive(std.Eq)
+pub struct Problem {
+    /// Where it is, such as `image_size.width`.
+    pub at: str,
+    pub message: str,
+}
+
+/// Compares an input with the schema, without sending anything. It reports what the schema rules
+/// out and names it does not know, which most models would ignore in silence. An empty list is no
+/// promise: models have rules that no schema tells. What the schema leaves open passes.
+pub fn Schema.check(s: Schema, input: std.json.Value) -> Vec<Problem> {
+    let root = input_schema(s.raw)
+    if root.is_null() { return [] }
+    check_value(s.raw, root, input, "", 0)
+}
+
+/// A schema can refer to itself without an end.
+const MAX_CHECK_DEPTH: u64 = 48
+
+priv fn problem(at: str, message: str) -> Problem {
+    Problem { at: if at.is_empty() { "input" } else { at.clone() }, message: message.clone() }
+}
+
+priv fn check_value(doc: std.json.Value, schema: std.json.Value, v: std.json.Value, at: str, depth: u64) -> Vec<Problem> {
+    let out = check_rules(doc, schema, v, at, depth)
+    if v.is_object() { check_names(doc, schema, v, at, mut out) }
+    out
+}
+
+/// Everything but unknown names. A schema can have parts that each know only some of the names,
+/// so [[fal.check_names]] looks at all of them together.
+priv fn check_rules(doc: std.json.Value, schema: std.json.Value, v: std.json.Value, at: str, depth: u64) -> Vec<Problem> {
+    if depth > MAX_CHECK_DEPTH { return [] }
+    let s = resolve(doc, schema)
+    let out: Vec<Problem> = []
+    for key in ["anyOf", "oneOf"] {
+        let ways = members(s, key)
+        if ways.is_empty() { continue }
+        // The problems of the way that the value comes closest to say the most.
+        let best: Option<Vec<Problem>> = .None
+        let forms: Vec<str> = []
+        // "One of these must be there" is written as parts that each require another name.
+        let missing: Vec<str> = []
+        for w in ways {
+            let way = resolve(doc, w)
+            let found = check_rules(doc, way, v, at, depth + 1)
+            if found.is_empty() { best = .Some([]); break }
+            if found.len() == 1 && found[0].message == MISSING { missing.push(found[0].at.clone()) }
+            for t in types_of(way) { if !forms.contains(t) { forms.push(t.clone()) } }
+            if has_type(way, v) {
+                let fewer = match best { .Some(b) => found.len() < b.len(), .None => true }
+                if fewer { best = .Some(found) }
+            }
+        }
+        let none_fits = match best { .Some(b) => !b.is_empty(), .None => true }
+        if none_fits && missing.len() > 1 && missing.len() == ways.len() {
+            out.push(problem(at, "needs one of ${std.text.join(missing, ", ")}"))
+            continue
+        }
+        match move best {
+            .Some(found) => for p in move found { out.push(p) },
+            .None => out.push(problem(at, "must be ${std.text.join(forms, " or ")}, not ${shown(v)}")),
+        }
+    }
+    for part in members(s, "allOf") { for p in check_rules(doc, part, v, at, depth + 1) { out.push(p.clone()) } }
+
+    let types = types_of(s)
+    if !types.is_empty() && !has_type(s, v) {
+        out.push(problem(at, "must be ${std.text.join(types, " or ")}, not ${shown(v)}"))
+        return out
+    }
+    let options = texts(s, "enum")
+    if opt_text(s, "const") is .Some(only) { options.push(only) }
+    if !options.is_empty() && !options.contains(scalar_text(v) ?? "") && !(v.is_null() && has_null(s)) {
+        out.push(problem(at, "must be one of ${std.text.join(options, ", ")}, not ${shown(v)}"))
+    }
+    if number_of(v) is .Some(n) {
+        if types.contains("integer") || types.contains("number") { check_limits(s, n, problem(at, shown(v)), mut out) }
+    }
+    if v.as_str() is .Some(text_value) {
+        if types.contains("string") { check_size(s, chars(text_value), true, at, mut out) }
+    }
+    if v.is_array() {
+        check_size(s, v.len(), false, at, mut out)
+        if s.get_view("items") is .Some(items) {
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(x) {
+                    for p in check_value(doc, items, x, inner(at, "$i"), depth + 1) { out.push(p.clone()) }
+                }
+            }
+        }
+    }
+    if v.is_object() { check_object(doc, s, v, at, depth, mut out) }
+    out
+}
+
+priv fn inner(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at.$key" } }
+
+const MISSING: str = "is missing"
+
+priv fn check_object(
+    doc: std.json.Value,
+    s: std.json.Value,
+    v: std.json.Value,
+    at: str,
+    depth: u64,
+    mut out: Vec<Problem>,
+) {
+    for name in texts(s, "required") {
+        if v.get_view(name) is .None { out.push(problem(inner(at, name), MISSING)) }
+    }
+    if member(s, "properties") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if v.get_view(keys[i]) is .Some(x) {
+                for p in check_value(doc, values[i], x, inner(at, keys[i]), depth + 1) { out.push(p.clone()) }
+            }
+        }
+    }
+}
+
+priv fn check_names(doc: std.json.Value, schema: std.json.Value, v: std.json.Value, at: str, mut out: Vec<Problem>) {
+    let known: Vec<str> = []
+    if is_open(doc, schema, 0, mut known) || known.is_empty() { return }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if known.contains(keys[i]) { continue }
+            let hint = match closest(keys[i], known) {
+                .Some(name) => "; did you mean $name?",
+                .None => "",
+            }
+            out.push(problem(inner(at, keys[i]), "is not an input of the model$hint"))
+        }
+    }
+}
+
+/// Collects the names that a schema and its parts know, and tells whether it takes others too.
+priv fn is_open(doc: std.json.Value, schema: std.json.Value, depth: u64, mut known: Vec<str>) -> bool {
+    if depth > MAX_CHECK_DEPTH { return true }
+    let s = resolve(doc, schema)
+    let more = member(s, "additionalProperties")
+    if more.is_object() || (more.as_bool() ?? false) { return true }
+    if member(s, "properties") is .Object { keys, .. } {
+        for i in 0..keys.len() { if !known.contains(keys[i]) { known.push(keys[i].clone()) } }
+    } else if text(s, "type") == "object" && s.get_view("allOf") is .None && s.get_view("anyOf") is .None && s.get_view("oneOf") is .None {
+        // An object that the schema says nothing about.
+        return true
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for part in members(s, key) { if is_open(doc, part, depth + 1, mut known) { return true } }
+    }
+    false
+}
+
+priv fn types_of(s: std.json.Value) -> Vec<str> {
+    let one = text(s, "type")
+    if one.is_empty() { texts(s, "type") } else { [one] }
+}
+
+priv fn has_null(s: std.json.Value) -> bool { types_of(s).contains("null") || truthy(s, "nullable") }
+
+/// Whether the value has a type that the schema takes. Models also take numbers and booleans
+/// written as text, so those pass.
+priv fn has_type(s: std.json.Value, v: std.json.Value) -> bool {
+    if v.is_null() && has_null(s) { return true }
+    let types = types_of(s)
+    if types.is_empty() { return true }
+    for t in types {
+        let ok = match t {
+            "string" => v.is_str(),
+            "boolean" => v.is_bool() || (v.is_str() && is_bool_text(v.as_str() ?? "")),
+            "number" => number_of(v) is .Some(_),
+            "integer" => if number_of(v) is .Some(n) { is_whole_number(n) } else { false },
+            "array" => v.is_array(),
+            "object" => v.is_object(),
+            "null" => v.is_null(),
+            _ => true,
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn is_bool_text(s: str) -> bool {
+    ["true", "false", "1", "0", "yes", "no", "on", "off"].to_vec().contains(std.text.ascii_lower_str(s))
+}
+
+priv fn is_whole_number(n: f64) -> bool {
+    // Beyond this every float is whole, and it would not fit an integer.
+    if n > 9.0e15 || n < -9.0e15 { return true }
+    n.to_i64().to_f64() == n
+}
+
+priv fn number_of(v: std.json.Value) -> Option<f64> {
+    if v.is_number() { return v.as_f64() }
+    if v.as_str() is .Some(s) { try std.num.parse_f64(s.trim()) } else { .None }
+}
+
+/// `found` has the place and the value as it was written.
+priv fn check_limits(s: std.json.Value, n: f64, found: Problem, mut out: Vec<Problem>) {
+    if opt_f64(s, "minimum") is .Some(least) {
+        if n < least { out.push(problem(found.at, "must be at least ${text(s, "minimum")}, not ${found.message}")) }
+    }
+    if opt_f64(s, "maximum") is .Some(most) {
+        if n > most { out.push(problem(found.at, "must be at most ${text(s, "maximum")}, not ${found.message}")) }
+    }
+    if opt_f64(s, "exclusiveMinimum") is .Some(least) {
+        if n <= least { out.push(problem(found.at, "must be more than ${text(s, "exclusiveMinimum")}, not ${found.message}")) }
+    }
+    if opt_f64(s, "exclusiveMaximum") is .Some(most) {
+        if n >= most { out.push(problem(found.at, "must be less than ${text(s, "exclusiveMaximum")}, not ${found.message}")) }
+    }
+}
+
+priv fn check_size(s: std.json.Value, size: u64, is_text: bool, at: str, mut out: Vec<Problem>) {
+    let (least, most, what) = if is_text { ("minLength", "maxLength", "characters") } else { ("minItems", "maxItems", "items") }
+    if opt_u64(s, least) is .Some(n) { if size < n { out.push(problem(at, "must have at least $n $what, not $size")) } }
+    if opt_u64(s, most) is .Some(n) { if size > n { out.push(problem(at, "must have at most $n $what, not $size")) } }
+}
+
+priv fn chars(s: str) -> u64 {
+    let n: u64 = 0
+    // Every byte but the ones that continue a character.
+    for b in std.bytes.of_str(s) { if b < 0x80 || b >= 0xC0 { n = n + 1 } }
+    n
+}
+
+/// The value for a message, cut short: it can be a whole image.
+priv fn shown(v: std.json.Value) -> str {
+    match v {
+        .List { .. } => "a list",
+        .Object { .. } => "an object",
+        _ => {
+            let s = v.encode()
+            if s.len() > 60 { "${s[..s.floor_char_boundary(57)]}..." } else { s }
+        },
+    }
+}
+
+/// The known name that a wrong one was probably meant to be.
+priv fn closest(name: str, known: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let limit: u64 = if name.len() < 3 { 0 } else { name.len() / 3 }
+    let least = limit + 1
+    for k in known {
+        let d = distance(name, k)
+        // `image` for `image_url` is further away than a typo, but as clear.
+        let d = if k.starts_with("${name}_") { std.num.min(d, 1) } else { d }
+        if d < least {
+            least = d
+            best = .Some(k.clone())
+        }
+    }
+    best
+}
+
+/// How many letters to add, drop or change to get from `a` to `b`.
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = corner + if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(change, std.num.min(row[j], corner) + 1)
+        }
+    }
+    row[b.len()]
+}

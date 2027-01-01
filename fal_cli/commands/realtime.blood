@@ -1,0 +1,240 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct RealtimeArgs {
+    /// The model, such as fal-ai/flux-2/klein/realtime
+    @cli.Command(positional: true)
+    model: str
+    /// The prompt; short for -i prompt=TEXT
+    @cli.Command(short: "p")
+    prompt: Option<str>
+    /// An input: KEY=TEXT, or KEY:=JSON for a number, boolean or list; a.b reaches into an object and a.0 into a list; repeatable
+    @cli.Command(short: "i", value_name: "KEY=VALUE")
+    input: Vec<str>
+    /// A local file to send inside the message, as a data URI; repeatable
+    @cli.Command(short: "f", value_name: "KEY=PATH")
+    file: Vec<str>
+    /// The whole input as JSON, @FILE or - for standard input
+    @cli.Command(value_name: "JSON")
+    input_json: Option<str>
+    /// Send the input without comparing it with the schema of the model first
+    no_check: bool
+    /// Send each line of standard input as a message of its own, in JSON
+    @cli.Command(short: "l", conflicts: "prompt input file input_json")
+    lines: bool
+    /// Like --lines, but send and receive at the same time. Ends some quiet seconds after the last
+    /// line: see --until-quiet, which is 5 without it
+    @cli.Command(conflicts: "lines replies prompt input file input_json")
+    duplex: bool
+    /// Write messages as JSON instead of MessagePack; the page of the model tells which it takes
+    json_messages: bool
+    /// How many answers to wait for after each message
+    @cli.Command(short: "r", conflicts: "until_quiet")
+    replies: u64 = 1
+    /// Take every answer until none comes for this many seconds
+    @cli.Command(value_name: "SECONDS")
+    until_quiet: Option<u64>
+    /// Seconds to wait for the next answer; the first one includes the start of the model
+    wait: u64 = 180
+    /// Save the images and other files of the answers in this folder
+    @cli.Command(short: "o", value_name: "DIR")
+    output: Option<str>
+}
+
+/// Reads the next line of standard input, or `.None` at its end.
+fn next_line(mut rest: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { fal.Error } {
+    loop {
+        let all = rest.view_of().to_vec()
+        let at = std.bytes.find_byte(all, 0, all.len(), '\n')
+        let ended = at == all.len()
+        let n = if ended { std.sys.Stdio.read_in(mut rest) catch { _ => fail bad_input("cannot read standard input") } } else { 0 }
+        if ended && n > 0 { continue }
+        if ended && all.is_empty() { return .None }
+        let line = std.text.from_utf8_slice(all[..at]) catch { _ => fail bad_input("standard input is not text") }
+        rest = std.bytes.Bytes.new()
+        if !ended { rest.push_bytes(all[at + 1..]) }
+        return .Some(line)
+    }
+}
+
+/// Puts local files into the input itself, because realtime models take no addresses.
+fn embed_files(input: std.json.Value, specs: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { fal.Error } {
+    let out = input.clone()
+    for spec in specs {
+        let (key, path) = split_pair(spec, "KEY=PATH")?
+        let data = std.sys.Fs.read(path) catch { _ => fail bad_input("cannot read $path") }
+        out = fal.put_path(out, key, fal.json_text(fal.data_uri(path, data)))?
+    }
+    out
+}
+
+fn show_message(m: fal.Message, dir: Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    say(m.data.encode())?
+    for b in m.blobs {
+        match dir {
+            .Some(d) => note("saved ${b.save(d)?}"),
+            .None => note("fal: ${b.at} has ${b.data.len()} bytes (${b.mime}); use -o DIR to save them"),
+        }
+    }
+}
+
+/// Shows the answers to one message. Returns whether the connection is still open.
+fn show_replies(mut r: fal.Realtime, a: RealtimeArgs) -> bool
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Fs, std.sys.Stdio
+    } fails { fal.Error } {
+    let got: u64 = 0
+    while a.until_quiet is .Some(_) || got < a.replies {
+        // The first answer may have to wait for the model to start, however short the quiet is.
+        let seconds = if got == 0 { a.wait } else { a.until_quiet ?? a.wait }
+        match r.receive(std.num.min(seconds, 86_400) * 1000)? {
+            .Message(m) => show_message(m, a.output)?,
+            .Nothing(.Closed) => {
+                note("the model closed the connection")
+                return false
+            },
+            .Nothing(.Silent) => {
+                if got > 0 && a.until_quiet is .Some(_) { return true }
+                fail fal.Error.WaitTimeout { request: "over the WebSocket", status: "no answer in $seconds seconds" }
+            },
+        }
+        got = got + 1
+    }
+    true
+}
+
+/// Standard input, read without waiting for it.
+struct Lines {
+    rest: std.bytes.Bytes,
+    poller: std.sys.Poller,
+    /// Files and the null device cannot be waited for, and never make anybody wait.
+    can_wait: bool,
+    ended: bool,
+}
+
+enum Line { Ready(str), NotYet, End }
+
+const STDIN: i32 = 0
+
+fn Lines.open() -> Lines needs { std.sys.Poll, std.sys.Fs } fails { fal.Error } {
+    let poller = std.sys.Poll.open() catch { _ => fail bad_input("cannot read standard input") }
+    let is_file = if std.sys.stdin_stat() is .Some(s) { s.kind == .File } else { false }
+    let registered: Result<(), std.sys.IoError> = if is_file { .Ok(()) } else {
+        try std.sys.Poll.register(mut poller, STDIN, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    }
+    Lines { rest: std.bytes.Bytes.new(), poller, can_wait: !is_file && registered is .Ok(_), ended: false }
+}
+
+/// The next whole line, if it is there already.
+fn Lines.next(mut l: Lines) -> Line needs { std.sys.Poll, std.sys.Stdio } fails { fal.Error } {
+    loop {
+        let all = l.rest.view_of().to_vec()
+        let at = std.bytes.find_byte(all, 0, all.len(), '\n')
+        if at < all.len() || (l.ended && !all.is_empty()) {
+            let line = std.text.from_utf8_slice(all[..at]) catch { _ => fail bad_input("standard input is not text") }
+            l.rest = std.bytes.Bytes.new()
+            if at < all.len() { l.rest.push_bytes(all[at + 1..]) }
+            return .Ready(line)
+        }
+        if l.ended { return .End }
+        if l.can_wait {
+            let events: Vec<std.sys.PollEvent> = []
+            let n = std.sys.Poll.wait(mut l.poller, mut events, .Some(0)) catch {
+                _ => fail bad_input("cannot read standard input")
+            }
+            if n == 0 { return .NotYet }
+        }
+        let n = std.sys.Stdio.read_in(mut l.rest) catch { _ => fail bad_input("cannot read standard input") }
+        if n == 0 { l.ended = true }
+    }
+}
+
+/// How long to listen before looking at standard input again. It is the most that a line waits.
+const TURN_MS: u64 = 20
+
+/// Sends lines as they come and shows answers as they come.
+fn talk(mut r: fal.Realtime, a: RealtimeArgs)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.Fs, std.sys.Stdio
+    } fails { fal.Error } {
+    let lines = Lines.open()?
+    defer std.sys.Poll.close(mut lines.poller) ?? ()
+    let quiet = std.num.min(a.until_quiet ?? 5, 86_400)
+    let heard = false
+    let ended = false
+    let since = std.sys.Clock.now()
+    loop {
+        while !ended {
+            match lines.next()? {
+                .Ready(line) => {
+                    if line.trim().is_empty() { continue }
+                    let input = std.json.Value.parse(line) catch { _ => fail bad_input("a line of standard input is not JSON") }
+                    r.send(input)?
+                    since = std.sys.Clock.now()
+                },
+                .NotYet => break,
+                .End => {
+                    ended = true
+                    since = std.sys.Clock.now()
+                },
+            }
+        }
+        match r.receive(TURN_MS)? {
+            .Message(m) => {
+                show_message(m, a.output)?
+                heard = true
+                since = std.sys.Clock.now()
+            },
+            .Nothing(.Closed) => {
+                note("the model closed the connection")
+                return
+            },
+            .Nothing(.Silent) => {
+                // Before the first answer the model may still be starting.
+                let limit = if heard { quiet } else { std.num.max(quiet, std.num.min(a.wait, 86_400)) }
+                if ended && std.sys.Clock.now() - since >= limit * 1_000_000_000 {
+                    if heard { return }
+                    fail fal.Error.WaitTimeout { request: "over the WebSocket", status: "no answer in $limit seconds" }
+                }
+            },
+        }
+    }
+}
+
+fn realtime(a: RealtimeArgs) -> u8
+    needs {
+        http.Client, http.HostLookup, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
+    } fails { fal.Error } {
+    let endpoint = fal.Endpoint.parse(a.model)?
+    if a.until_quiet is .Some(s) { if s == 0 { fail bad_input("--until-quiet must be at least 1") } }
+    let given = Inputs { prompt: a.prompt.clone(), input: a.input.clone(), file: a.file.clone(), json: a.input_json.clone() }
+    let first = embed_files(build_input(given)?, a.file)?
+    let c = connect()?
+    // Models that take JSON relay the many kinds of events of another provider, and lines can be
+    // anything, so only a single input has one schema to compare it with.
+    if !a.no_check && !a.lines && !a.duplex && !a.json_messages {
+        if schema_if_possible(endpoint) is .Some(s) { check_input(s, first)? }
+    }
+    let wire = if a.json_messages { fal.Wire.Json } else { fal.Wire.MessagePack }
+    let r = c.realtime(endpoint, fal.RealtimeOptions { wire })?
+    defer fal.Realtime.close(move r)
+    if a.duplex {
+        talk(mut r, a)?
+        return EXIT_OK
+    }
+    if !a.lines {
+        r.send(first)?
+        let _ = show_replies(mut r, a)?
+        return EXIT_OK
+    }
+    let rest = std.bytes.Bytes.new()
+    loop {
+        let .Some(line) = next_line(mut rest)? else { break }
+        if line.trim().is_empty() { continue }
+        let input = std.json.Value.parse(line) catch { _ => fail bad_input("a line of standard input is not JSON") }
+        r.send(input)?
+        if !show_replies(mut r, a)? { break }
+    }
+    EXIT_OK
+}

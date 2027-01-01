@@ -1,0 +1,53 @@
+namespace fal_cli
+
+fn parse(args: Vec<str>) -> Command fails { cli.Usage } { cli.parse<Command>(args)? }
+
+fn route(method: http.Method, path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, http.StubMatch.Exact { path: path.clone() }, status, body)
+}
+
+/// `requests` leaves out the reading of schemas.
+struct Ran { code: u8, out: str, err: str, requests: Vec<http.ClientRequest>, files: Vec<str> }
+
+/// Runs one command with a key, a file `a.png` and a folder `out`.
+fn execute(args: Vec<str>, move routes: Vec<http.StubRoute>) -> Ran needs { std.sys.Tty } {
+    provide {
+        http.Client.Stub(http.ClientStubConfig { routes }),
+        std.sys.Clock.Test, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture
+    } {
+        std.sys.Env.Test.set("FAL_KEY", "key-0123456789")
+        std.sys.Fs.write("a.png", std.bytes.of_str("DATA")) ?? ()
+        std.sys.Fs.write("b.png", std.bytes.of_str("DATA")) ?? ()
+        std.sys.Fs.write("in.json", std.bytes.of_str("{\"a\":1}")) ?? ()
+        std.sys.Fs.make_dir_all("out") ?? ()
+        let command = parse(args) catch { u => return Ran { code: 99, out: cli.show(u), err: "", requests: [], files: [] } }
+        let code = settle(try dispatch(command))
+        Ran {
+            code,
+            out: std.sys.Stdio.Capture.stdout_text() ?? "",
+            err: std.sys.Stdio.Capture.stderr_text() ?? "",
+            requests: [q.clone() for q in http.ClientStubCtrl.requests() if !q.url.contains("/api/openapi/")],
+            files: [e.name.clone() for e in std.sys.Fs.list("out") ?? []],
+        }
+    }
+}
+
+fn body_of(r: http.ClientRequest) -> str {
+    match r.body {
+        .Json { data } => data.clone(),
+        _ => "",
+    }
+}
+
+const ONE_IMAGE: str = r#"{"images":[{"url":"https://x.test/f/a.png"}],"seed":7}"#
+
+/// A queue that finishes the request `r-1` of `a/b` with `output`.
+fn queue(output: str) -> Vec<http.StubRoute> {
+    [
+        route(.Post, "/a/b", 200, r#"{"request_id":"r-1"}"#),
+        route(.Get, "/a/requests/r-1/status", 404, "{}"),
+        route(.Get, "/a/b/requests/r-1/status", 200, r#"{"status":"COMPLETED","request_id":"r-1","metrics":{"inference_time":1.25}}"#),
+        route(.Get, "/a/b/requests/r-1", 200, output),
+        route(.Get, "/f/a.png", 200, "IMG"),
+    ]
+}

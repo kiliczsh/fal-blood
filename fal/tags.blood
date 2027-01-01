@@ -1,0 +1,59 @@
+namespace fal
+
+/// A label of your own on a request, to split costs by, such as `team=design`. Tags change
+/// neither the run nor its price. fal shows them in reports only for accounts it enabled that for.
+/// Put no secret or personal data in one.
+@derive(std.Eq)
+pub struct Tag { pub key: str, pub value: str }
+
+const MAX_TAGS: u64 = 10
+
+/// Reads `KEY=VALUE`. fal lowercases keys, and drops a tag that breaks its rules without a word,
+/// so this refuses such a tag.
+pub fn Tag.parse(s: str) -> Tag fails { Error } {
+    let at = s.find("=") catch { _ => fail invalid("'$s' is not a tag; write KEY=VALUE") }
+    let tag = Tag { key: std.text.ascii_lower_str(s[..at].trim()), value: s[at + 1..].trim() }
+    if tag.key.is_empty() || tag.key.len() > 64 || tag.key.starts_with("fal.") {
+        fail invalid("'${tag.key}' cannot be the key of a tag; use up to 64 characters that do not start with fal.")
+    }
+    for b in std.bytes.of_str(tag.key) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { fail invalid("the key '${tag.key}' of a tag can only have letters, digits, '.', '_' and '-'") }
+    }
+    for b in std.bytes.of_str(tag.value) {
+        if b < 0x20 || b > 0x7E || b == ',' { fail invalid("the value of the tag ${tag.key} must be plain ASCII without a comma") }
+    }
+    let is_reserved = tag.value == "*" || (tag.value.starts_with("(") && tag.value.ends_with(")"))
+    if tag.value.is_empty() || tag.value.len() > 256 || is_reserved {
+        fail invalid("'${tag.value}' cannot be the value of the tag ${tag.key}")
+    }
+    tag
+}
+
+pub fn Tag.to_text(t: Tag) -> str { "${t.key}=${t.value}" }
+
+/// What fal reports for requests without the tag.
+pub const UNTAGGED: str = "(untagged)"
+
+priv fn tags_header(tags: Vec<Tag>) -> str fails { Error } {
+    if tags.len() > MAX_TAGS { fail invalid("a request can have up to $MAX_TAGS tags") }
+    let size: u64 = 0
+    let out: Vec<str> = []
+    for t in tags {
+        let checked = Tag.parse(t.to_text())?
+        size = size + checked.key.len() + checked.value.len()
+        out.push(checked.to_text())
+    }
+    if size > 1024 { fail invalid("the tags of a request can have up to 1 KB together") }
+    std.text.join(out, ",")
+}
+
+priv fn read_tags(v: std.json.Value) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    if member(v, "tags") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push(Tag { key: keys[i].clone(), value: scalar_text(values[i]) ?? UNTAGGED })
+        }
+    }
+    out
+}

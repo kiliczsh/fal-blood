@@ -1,0 +1,265 @@
+namespace fal
+
+/// A request of the past.
+pub struct PastRequest {
+    pub id: str,
+    pub endpoint: str,
+    /// Such as `2027-01-01T10:00:05Z`.
+    pub started_at: str,
+    /// Empty while it runs.
+    pub ended_at: str,
+    /// The HTTP status of the result, once there is one.
+    pub status: Option<u64>,
+    pub duration_s: Option<f64>,
+    /// Null unless payloads were asked for and fal stored them.
+    pub input: std.json.Value,
+    pub output: std.json.Value,
+    pub raw: std.json.Value,
+}
+
+pub struct RequestPage { pub requests: Vec<PastRequest>, pub next: Option<str> }
+
+@derive(Copy, std.Eq)
+pub enum Outcome {
+    Success,
+    Error,
+    /// The input was refused.
+    UserError,
+}
+
+/// Times are dates such as `2027-01-31` or times such as `2027-01-31T08:00:00Z`.
+pub struct RequestQuery {
+    /// fal takes the last 24 hours without a start.
+    pub start: Option<str> = .None,
+    /// Up to this time, without it.
+    pub end: Option<str> = .None,
+    pub outcome: Option<Outcome> = .None,
+    /// Also read the inputs and outputs.
+    pub payloads: bool = false,
+    pub limit: u64 = 20,
+    /// The `next` of the page before.
+    pub cursor: Option<str> = .None,
+}
+
+priv fn with_opt(url: str, key: str, value: Option<str>) -> str {
+    match value {
+        .Some(v) => with_param(url, key, v),
+        .None => url.clone(),
+    }
+}
+
+priv fn next_of(v: std.json.Value) -> Option<str> {
+    if truthy(v, "has_more") { opt_text(v, "next_cursor") } else { .None }
+}
+
+priv fn read_requests(v: std.json.Value, key: str) -> RequestPage {
+    let requests: Vec<PastRequest> = []
+    for r in members(v, key) {
+        requests.push(PastRequest {
+            id: text(r, "request_id"),
+            endpoint: text(r, "endpoint_id"),
+            started_at: text(r, "started_at"),
+            ended_at: text(r, "ended_at"),
+            status: opt_u64(r, "status_code"),
+            duration_s: opt_f64(r, "duration"),
+            input: member(r, "json_input"),
+            output: member(r, "json_output"),
+            raw: r.clone(),
+        })
+    }
+    RequestPage { requests, next: next_of(v) }
+}
+
+/// Lists the past requests of one model, the latest first.
+pub fn Client.requests(c: Client, endpoint: Endpoint, q: RequestQuery) -> RequestPage
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/models/requests/by-endpoint", "endpoint_id", endpoint.to_text())
+    url = with_param(url, "limit", "${q.limit}")
+    url = with_opt(with_opt(with_opt(url, "start", q.start), "end", q.end), "cursor", q.cursor)
+    if q.outcome is .Some(o) {
+        url = with_param(url, "status", match o { .Success => "success", .Error => "error", .UserError => "user_error" })
+    }
+    if q.payloads { url = with_param(url, "expand", "payloads") }
+    read_requests(read(c, big_get(url))?, "items")
+}
+
+/// Lists the past requests of every model, the latest first, or the ones whose results look like
+/// what `words` describe.
+pub fn Client.search_requests(c: Client, words: str, limit: u64, cursor: Option<str>) -> RequestPage
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/models/requests/search", "limit", "$limit")
+    if !words.is_empty() { url = with_param(url, "query", words) }
+    read_requests(read(c, big_get(with_opt(url, "cursor", cursor)))?, "results")
+}
+
+priv fn big_get(url: str) -> http.ClientRequest {
+    http.ClientRequest.get(url).with_max_response_bytes(MAX_ANSWER_BYTES)
+}
+
+/// What an account used of one model.
+pub struct UsageLine {
+    pub endpoint: str,
+    /// What is counted, such as `image`.
+    pub unit: str,
+    pub quantity: f64,
+    /// What it cost after discounts.
+    pub cost: f64,
+    pub currency: str,
+    /// Only filled for [[fal.UsageQuery]] with `tagged`.
+    pub tags: Vec<Tag> = [],
+}
+
+/// What an account used in one period.
+pub struct UsageBucket {
+    /// When the period starts.
+    pub start: str,
+    pub lines: Vec<UsageLine>,
+}
+
+@derive(Copy, std.Eq)
+pub enum Period { Hour, Day, Week, Month }
+
+pub struct UsageQuery {
+    /// See [[fal.RequestQuery]].
+    pub start: Option<str> = .None,
+    pub end: Option<str> = .None,
+    pub endpoint: Option<Endpoint> = .None,
+    /// fal picks one that suits the time without it.
+    pub period: Option<Period> = .None,
+    /// Split the report by tags. fal has to enable this for the account, and the newest usage is
+    /// missing for a while.
+    pub tagged: bool = false,
+    /// Only requests with these tags. Different keys must all fit, and one key may have any of its
+    /// values. A filter also splits the report.
+    pub tags: Vec<Tag> = [],
+}
+
+priv fn with_tags(url: str, q: UsageQuery, source: str) -> str {
+    if !q.tagged && q.tags.is_empty() { return url.clone() }
+    let out = with_param(url, "source", source)
+    for t in q.tags { out = with_param(out, "tag", t.to_text()) }
+    out
+}
+
+/// A report of more pages than this is refused, so that a wrong answer cannot loop for ever.
+const MAX_REPORT_PAGES: u64 = 1000
+
+/// Reads what the account used, period by period. Needs a key that may read billing.
+pub fn Client.usage(c: Client, q: UsageQuery) -> Vec<UsageBucket>
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/models/usage", "expand", "time_series")
+    // Without this, fal moves the start and the end to whole periods.
+    url = with_param(url, "bound_to_timeframe", "false")
+    url = with_opt(with_opt(url, "start", q.start), "end", q.end)
+    if q.endpoint is .Some(e) { url = with_param(url, "endpoint_id", e.to_text()) }
+    if q.period is .Some(p) {
+        url = with_param(url, "timeframe", match p { .Hour => "hour", .Day => "day", .Week => "week", .Month => "month" })
+    }
+    url = with_tags(url, q, "tagged-estimate")
+    let out: Vec<UsageBucket> = []
+    for page in read_pages(c, url)? {
+        for b in members(page, "time_series") {
+            let lines: Vec<UsageLine> = []
+            for l in members(b, "results") {
+                lines.push(UsageLine {
+                    endpoint: text(l, "endpoint_id"),
+                    unit: text(l, "unit"),
+                    quantity: opt_f64(l, "quantity") ?? 0.0,
+                    cost: opt_f64(l, "cost_total") ?? 0.0,
+                    currency: text(l, "currency"),
+                    tags: read_tags(l),
+                })
+            }
+            out.push(UsageBucket { start: text(b, "bucket"), lines })
+        }
+    }
+    out
+}
+
+priv fn read_pages(c: Client, url: str) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock } fails { Error } {
+    let out: Vec<std.json.Value> = []
+    let cursor: Option<str> = .None
+    for _ in 0..MAX_REPORT_PAGES {
+        let page = read(c, big_get(with_opt(url, "cursor", cursor)))?
+        let next = next_of(page)
+        out.push(page)
+        if next is .None { return out }
+        cursor = next
+    }
+    fail Error.Decode { status: 200, message: "the report does not end" }
+}
+
+/// Adds up periods: one line for each model, unit and set of tags, the most expensive first.
+pub fn total_usage(buckets: Vec<UsageBucket>) -> Vec<UsageLine> {
+    let out: Vec<UsageLine> = []
+    for b in buckets {
+        for l in b.lines {
+            let at: u64 = 0
+            while at < out.len() && !is_same_kind(out[at], l) { at = at + 1 }
+            if at == out.len() {
+                out.push(l.clone())
+            } else {
+                out[at].quantity = out[at].quantity + l.quantity
+                out[at].cost = out[at].cost + l.cost
+            }
+        }
+    }
+    out.sort_by { (a: UsageLine, b: UsageLine) -> std.Ordering =>
+        if a.cost > b.cost { std.Ordering.Less } else if a.cost < b.cost { std.Ordering.Greater } else { a.endpoint.cmp(b.endpoint) }
+    }
+    out
+}
+
+priv fn is_same_kind(a: UsageLine, b: UsageLine) -> bool {
+    a.endpoint == b.endpoint && a.unit == b.unit && a.currency == b.currency && a.tags == b.tags
+}
+
+/// What one request cost, in US dollars.
+pub struct Charge {
+    pub request: str,
+    pub endpoint: str,
+    pub at: str,
+    pub cost: f64,
+    /// Only filled for a query with `tagged`.
+    pub tags: Vec<Tag>,
+    pub raw: std.json.Value,
+}
+
+pub struct ChargePage { pub charges: Vec<Charge>, pub next: Option<str> }
+
+/// Lists what single requests cost. Needs a key that may read billing. fal takes up to 90 days.
+pub fn Client.charges(c: Client, q: UsageQuery, limit: u64, cursor: Option<str>) -> ChargePage
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let url = with_param("${c.hosts.platform}/models/billing-events", "limit", "$limit")
+    url = with_opt(with_opt(with_opt(url, "start", q.start), "end", q.end), "cursor", cursor)
+    if q.endpoint is .Some(e) { url = with_param(url, "endpoint_id", e.to_text()) }
+    url = with_tags(url, q, "tagged-billed")
+    let res = read(c, big_get(url))?
+    let charges: Vec<Charge> = []
+    for e in members(res, "billing_events") {
+        charges.push(Charge {
+            request: text(e, "request_id"),
+            endpoint: text(e, "endpoint_id"),
+            at: text(e, "timestamp"),
+            cost: opt_f64(e, "cost_total") ?? 0.0,
+            tags: read_tags(e),
+            raw: e.clone(),
+        })
+    }
+    ChargePage { charges, next: next_of(res) }
+}
+
+/// A file of a deleted request. `error` says why it is still there.
+@derive(std.Eq)
+pub struct DeletedFile { pub url: str, pub error: Option<str> }
+
+/// Deletes what fal stored of a request for good: its input, its output and the files that the
+/// model made. Files that were sent stay, because other requests may use them, and so does the
+/// bill. Needs a key with every permission.
+pub fn Client.delete_payloads(c: Client, request: str) -> Vec<DeletedFile> needs { http.Client } fails { Error } {
+    if !is_request_id(request) { fail invalid("'$request' is not a request id") }
+    let res = send(c, http.ClientRequest.delete("${c.hosts.platform}/models/requests/$request/payloads"))?
+    let out: Vec<DeletedFile> = []
+    for f in members(res, "cdn_delete_results") { out.push(DeletedFile { url: text(f, "link"), error: opt_text(f, "exception") }) }
+    out
+}

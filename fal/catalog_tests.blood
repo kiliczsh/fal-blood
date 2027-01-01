@@ -1,0 +1,46 @@
+namespace fal
+
+const DOC: str = r##"{"info":{"x-fal-metadata":{"endpointId":"a/b","category":"text-to-image","about":"An app"}},"components":{"schemas":{"In":{"required":["prompt"],"x-fal-order-properties":["size","prompt"],"properties":{"prompt":{"type":"string","description":"\n  What to\n  draw "},"size":{"anyOf":[{"$ref":"#/components/schemas/Size"},{"type":"string","enum":["small","big"]}],"default":"big"},"image_urls":{"type":"array","items":{"type":"string"}},"seed":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]},"tree":{"$ref":"#/components/schemas/Tree"}}},"Size":{"type":"object","properties":{"width":{"type":"integer","maximum":9}}},"Tree":{"type":"object","properties":{"child":{"$ref":"#/components/schemas/Tree"}}},"Out":{"properties":{"seed":{"type":"integer"}}},"Status":{"properties":{"status":{"type":"string"}}}}},"paths":{"/a/b":{"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/In"}}}}}},"/a/b/requests/{request_id}/status":{"get":{"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Status"}}}}}}},"/a/b/requests/{request_id}":{"get":{"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Out"}}}}}}}}}"##
+
+test "a schema lists its fields, the required ones first" {
+    provide { http.Client.Stub(api([reply(.Get, "/api/openapi/queue/openapi.json", 200, DOC)])), std.sys.Clock.Test } {
+        let s = Client.new("k").schema(schnell()?)?
+        // The website gets no key.
+        assert !http.ClientStubCtrl.requests()[0].headers.contains("authorization")
+        assert std.text.join([f.name.clone() for f in s.input], " ") == "prompt size image_urls seed tree"
+        assert s.input[0].required && s.input[0].description == "What to draw"
+        let size = s.input[1].clone()
+        assert size.kind == "object or string" && std.text.join(size.options, ",") == "small,big"
+        assert (size.default_value ?? "") == "\"big\"" && size.fields[0].name == "width"
+        assert s.input[2].is_list() && s.input[2].kind == "list of string"
+        assert s.input[3].kind == "integer" && (s.input[3].minimum ?? "") == "0"
+        // A schema that contains itself ends.
+        assert s.input[4].fields[0].fields[0].fields[0].fields.is_empty()
+        assert s.output.len() == 1 && s.output[0].name == "seed"
+    }
+}
+
+test "a model that does not exist is a usage error" {
+    provide { http.Client.Stub(api([reply(.Get, "/api/openapi/queue/openapi.json", 404, "null")])), std.sys.Clock.Test } {
+        let r: Result<Schema, Error> = try Client.anonymous().schema(schnell()?)
+        if r is .Err(e) { assert e is .Invalid { .. } } else { assert false }
+    }
+}
+
+test "a search reads a page" {
+    provide { http.Client.Stub(api([reply(.Get, "/v1/models", 200, r#"{"models":[{"endpoint_id":"a/b","metadata":{"display_name":"B","category":"c"}}],"next_cursor":"Mg","has_more":true}"#)])), std.sys.Clock.Test } {
+        let page = Client.anonymous().models(ModelQuery { search: "a b", limit: 1 })?
+        assert page.models[0].id == "a/b" && page.models[0].title == "B" && (page.next ?? "") == "Mg"
+        let q = http.ClientStubCtrl.requests()[0]
+        assert q.url == "https://api.fal.ai/v1/models?limit=1&q=a%20b&status=active"
+        assert !q.headers.contains("authorization")
+    }
+}
+
+test "an estimate explains what it cannot tell" {
+    provide { http.Client.Stub(api([reply(.Post, "/v1/models/pricing/estimate", 200, r#"{"confidence":"unavailable","cost_total":null,"items":[{"warnings":[],"error":{"type":"invalid_input","message":"bad input","errors":[{"loc":["body","prompt"],"msg":"field required"}]}}]}"#)])), std.sys.Clock.Test } {
+        let e = Client.new("k").estimate(schnell()?, hi())?
+        assert e.total is .None && std.text.join(e.notes, "|") == "bad input|prompt: field required"
+        assert sent_text(http.ClientStubCtrl.requests()[0]) == r#"{"items":[{"endpoint_id":"fal-ai/flux/schnell","input":{"prompt":"hi"}}]}"#
+    }
+}

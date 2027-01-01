@@ -1,0 +1,47 @@
+namespace fal
+
+const BODY: str = r#"{"request_id":"r","status":"ERROR","error":"boom","payload":{"detail":"x"}}"#
+
+fn call(timestamp: str, signature: str, body: str) -> WebhookCall {
+    WebhookCall { request_id: "r", user_id: "u", timestamp: timestamp.clone(), signature: signature.clone(), body: std.bytes.of_str(body) }
+}
+
+test "only a fresh call with fal's signature is read" {
+    provide { crypto.Unaudited, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(10_000))
+        let secret = crypto.ed25519.SecretKey.from_bytes(Vec.filled<u8>(32, 7))?
+        defer crypto.ed25519.SecretKey.wipe(move secret)
+        let other = crypto.ed25519.SecretKey.from_bytes(Vec.filled<u8>(32, 8))?
+        defer crypto.ed25519.SecretKey.wipe(move other)
+        let key = secret.public_key()?
+        let message = "r\nu\n10000\n${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(BODY)))}"
+        let signature = std.enc.hex_str(secret.sign(std.bytes.of_str(message))?.to_bytes())
+
+        let got = verify_webhook(call("10000", signature, BODY), [other.public_key()?, key])?
+        assert !got.succeeded && got.error == "boom" && got.request_id == "r"
+
+        for bad in [
+            call("10000", signature, "{}"),
+            call("10001", signature, BODY),
+            call("9000", signature, BODY),
+            call("x", signature, BODY),
+            call("10000", "zz", BODY),
+            call("10000", "", BODY),
+        ] {
+            let r: Result<WebhookResult, Error> = try verify_webhook(bad, [key])
+            assert r is .Err(_)
+        }
+        let wrong_key: Result<WebhookResult, Error> = try verify_webhook(call("10000", signature, BODY), [other.public_key()?])
+        assert wrong_key is .Err(_)
+        let no_keys: Result<WebhookResult, Error> = try verify_webhook(call("10000", signature, BODY), [])
+        assert no_keys is .Err(_)
+    }
+}
+
+test "the signing keys are read without a key" {
+    // This is a key that fal publishes, with the padding it sends.
+    provide { http.Client.Stub(api([reply(.Get, "/.well-known/jwks.json", 200, r#"{"keys":[{"kty":"OKP","x":"NMOcwQLVF494guGt0sxNwgfdt0_WQCuHwLIXKu4zg4U="}]}"#)])), std.sys.Clock.Test } {
+        assert Client.new("k").webhook_keys()?.len() == 1
+        assert !http.ClientStubCtrl.requests()[0].headers.contains("authorization")
+    }
+}

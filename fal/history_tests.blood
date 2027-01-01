@@ -1,0 +1,45 @@
+namespace fal
+
+test "past requests are listed for one model or for all" {
+    let item = r#"{"request_id":"r","endpoint_id":"a/b","started_at":"2027-01-01T00:00:05Z","ended_at":null,"status_code":200,"duration":7.8,"json_input":{"prompt":"cat"}}"#
+    provide {
+        http.Client.Stub(api([
+            reply(.Get, "/v1/models/requests/by-endpoint", 200, "{\"items\":[$item],\"next_cursor\":\"Mg\",\"has_more\":true}"),
+            reply(.Get, "/v1/models/requests/search", 200, "{\"results\":[$item],\"next_cursor\":null,\"has_more\":false}"),
+        ])),
+        std.sys.Clock.Test
+    } {
+        let page = Client.new("k").requests(schnell()?, RequestQuery { start: .Some("2027-01-01"), outcome: .Some(.UserError), payloads: true, limit: 5 })?
+        let r = page.requests[0].clone()
+        assert r.id == "r" && (r.status ?? 0) == 200 && (r.duration_s ?? 0.0) == 7.8 && r.ended_at == ""
+        assert r.input.encode() == r#"{"prompt":"cat"}"# && r.output.is_null() && (page.next ?? "") == "Mg"
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("?endpoint_id=fal-ai%2Fflux%2Fschnell&limit=5&start=2027-01-01&status=user_error&expand=payloads")
+        let all = Client.new("k").search_requests("red cat", 3, .None)?
+        assert all.requests.len() == 1 && all.next is .None
+        assert http.ClientStubCtrl.requests()[1].url.ends_with("?limit=3&query=red%20cat")
+    }
+}
+
+fn line(endpoint: str, cost: f64) -> UsageLine {
+    UsageLine { endpoint: endpoint.clone(), unit: "image", quantity: 2.0, cost, currency: "USD" }
+}
+
+test "usage is added up over periods, the most expensive first" {
+    let total = total_usage([
+        UsageBucket { start: "1", lines: [line("a/a", 1.0), line("a/b", 1.5)] },
+        UsageBucket { start: "2", lines: [line("a/a", 1.0)] },
+    ])
+    assert total.len() == 2 && total[0].endpoint == "a/a" && total[0].cost == 2.0 && total[0].quantity == 4.0
+}
+
+test "usage is read, and a report without an end is refused" {
+    provide { http.Client.Stub(api([reply(.Get, "/v1/models/usage", 200, r#"{"time_series":[{"bucket":"b","results":[{"endpoint_id":"a/b","unit":"image","quantity":4,"cost_subtotal":0.4,"cost_total":0.32,"currency":"USD"}]}],"next_cursor":null,"has_more":false}"#)])), std.sys.Clock.Test } {
+        let got = Client.new("k").usage(UsageQuery { period: .Some(.Day) })?
+        assert got[0].start == "b" && got[0].lines[0].cost == 0.32 && got[0].lines[0].quantity == 4.0
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("?expand=time_series&bound_to_timeframe=false&timeframe=day")
+    }
+    provide { http.Client.Stub(api([reply(.Get, "/v1/models/usage", 200, r#"{"time_series":[],"next_cursor":"Mg","has_more":true}"#)])), std.sys.Clock.Test } {
+        let r: Result<Vec<UsageBucket>, Error> = try Client.new("k").usage(UsageQuery {})
+        assert r is .Err(_)
+    }
+}

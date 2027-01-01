@@ -1,0 +1,104 @@
+namespace fal
+
+/// The largest answer that is read into memory. A model in `sync_mode` puts whole files in it.
+const MAX_ANSWER_BYTES: u64 = 268_435_456
+
+/// Credentials and addresses of fal. It holds no connection, so one value can serve every call.
+///
+/// Calls need an `http.Client`, which the program picks at its root. Tests provide
+/// `http.Client.Stub`.
+pub struct Client {
+    priv key: Option<std.Redacted<str>>,
+    priv hosts: Hosts,
+}
+
+/// Where calls go, each without a trailing slash. Every one of these hosts gets the key.
+pub struct Hosts {
+    pub queue: str = "https://queue.fal.run",
+    pub run: str = "https://fal.run",
+    /// File uploads and the keys that sign webhooks.
+    pub rest: str = "https://rest.fal.ai",
+    /// Model search, prices and the account.
+    pub platform: str = "https://api.fal.ai/v1",
+    /// Model schemas.
+    pub site: str = "https://fal.ai",
+}
+
+/// A client with an API key from <https://fal.ai/dashboard/keys>.
+pub fn Client.new(key: str) -> Client {
+    Client { key: .Some(std.Redacted.new<str>(key.clone())), hosts: Hosts {} }
+}
+
+/// A client without a key, which can search models and read their inputs.
+pub fn Client.anonymous() -> Client { Client { key: .None, hosts: Hosts {} } }
+
+/// Sends calls to other addresses, such as fal's backup hosts.
+pub fn Client.with_hosts(move c: Client, move hosts: Hosts) -> Client {
+    c.hosts = move hosts
+    c
+}
+
+priv fn with_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } {
+    try { http.ClientRequest.with_header(move req, name, value)? } catch {
+        // The value may be the key, so it is not repeated.
+        _ => fail invalid("the value for the $name header has characters a header cannot hold")
+    }
+}
+
+priv fn authorize(c: Client, move req: http.ClientRequest) -> http.ClientRequest fails { Error } {
+    match c.key {
+        .Some(key) => with_header(move req, "authorization", "Key ${key.expose()}")?,
+        .None => req,
+    }
+}
+
+priv fn transport(e: http.ClientError) -> Error { Error.Transport { message: e.describe() } }
+
+/// Sends a request as it is, without the key.
+priv fn exchange(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let res = http.Client.execute(req) catch { e => fail transport(e) }
+    if res.status < 200 || res.status > 299 { fail refusal(res.status, res.headers, res.body) }
+    res
+}
+
+priv fn parse_body(status: u16, body: [u8]) -> std.json.Value fails { Error } {
+    std.json.Value.parse_bytes(body) catch { _ => fail Error.Decode { status, message: "the body is not JSON" } }
+}
+
+/// Sends a request with the key and reads the JSON answer.
+priv fn send(c: Client, move req: http.ClientRequest) -> std.json.Value needs { http.Client } fails { Error } {
+    let res = exchange(authorize(c, move req)?)?
+    parse_body(res.status, res.body)?
+}
+
+/// Like [[fal.send]], but repeats a call that only reads, after 1, 2 and 4 seconds, while the
+/// failure looks temporary. Calls that start work are never repeated.
+priv fn read(c: Client, req: http.ClientRequest) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let delay: i64 = 1
+    for _ in 0..3 {
+        let outcome: Result<std.json.Value, Error> = try send(c, req.clone())
+        match move outcome {
+            .Ok(v) => return v,
+            .Err(e) => if !may_pass(e) { fail e },
+        }
+        std.sys.Clock.sleep(std.time.seconds(delay))
+        delay = delay * 2
+    }
+    send(c, req.clone())?
+}
+
+/// Whether a failed read is worth another try.
+priv fn may_pass(e: Error) -> bool {
+    match e {
+        .Transport { .. } | .Decode { .. } => true,
+        .Api { status, .. } => is_transient(status) || status == 500,
+        _ => false,
+    }
+}
+
+priv fn with_param(url: str, key: str, value: str) -> str {
+    let out = ""
+    std.url.push_with_query(mut out, url, key, value, .Percent)
+    out
+}

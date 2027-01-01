@@ -1,0 +1,38 @@
+namespace fal_cli
+
+fn field(name: str, kind: str, required: bool) -> fal.Field {
+    fal.Field {
+        name: name.clone(), kind: kind.clone(), description: "", required, default_value: .None, options: [],
+        minimum: .None, maximum: .None, fields: [],
+    }
+}
+
+fn schema(endpoint: str, move input: Vec<fal.Field>, move output: Vec<fal.Field>, queued: bool) -> fal.Schema {
+    fal.Schema { endpoint: endpoint.clone(), category: "", about: "", input, output, queued, raw: std.json.Value.Null }
+}
+
+test "names become Blood names" {
+    assert model_name("fal-ai/flux-2/klein") == "Flux2Klein"
+    assert model_name("fal-ai/3d-maker") == "MFalAi3dMaker"
+    assert field_ident("type") == "r#type" && field_ident("guidanceScale") == "guidance_scale"
+    assert field_ident("2nd image") == "n2nd_image" && field_ident("ç") == "field"
+    assert option_ident("16:9") == "V169" && option_ident("") == "V" && option_ident("other") == "VOther"
+    assert std.text.join(unique(["a", "b", "a", "a"]), " ") == "a b a2 a3"
+    assert string_literal("a\"$$b") == r#""a\"$$b""#
+}
+
+test "a model becomes types" {
+    let size = fal.Field { options: ["big"], fields: [field("width", "integer", true)], ..field("size", "object or string", false) }
+    let images = fal.Field { fields: [field("url", "string", true)], ..field("images", "list of object", true) }
+    let code = types_code([schema("a/b", [field("prompt", "string", true), size], [images], true)], "app.models")
+    for part in [
+        "namespace app.models\n",
+        "    pub prompt: str,\n",
+        "    pub size: Option<BInputSize> = .None,\n",
+        "    Custom(BInputSizeCustom),\n",
+        "        .Big => fal.json_text(\"big\"),\n",
+        "    pub images: Vec<BOutputImages>,\n",
+        "pub fn BInput.run(",
+    ] { assert code.contains(part) }
+    assert !types_code([schema("a/b/realtime", [], [], false)], "m").contains(".run(")
+}

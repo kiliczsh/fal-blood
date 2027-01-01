@@ -1,0 +1,21 @@
+namespace fal
+
+test "every shape of fal's errors is read" {
+    let none = http.ClientHeaders.new()
+    let validation = refusal(422, none, std.bytes.of_str(r#"{"detail":[{"loc":["body","prompt"],"msg":"field required","type":"missing"},{"loc":["body","size",0],"msg":"too big","type":"x"}]}"#))
+    assert validation == Error.Api { status: 422, kind: "missing", message: "prompt: field required; size.0: too big", retryable: false }
+    let infra = refusal(503, none, std.bytes.of_str(r#"{"detail":"Runner gone","error_type":"runner_disconnected"}"#))
+    assert infra == Error.Api { status: 503, kind: "runner_disconnected", message: "Runner gone", retryable: true }
+    let platform = refusal(401, none, std.bytes.of_str(r#"{"error":{"type":"authorization_error","message":"API key authentication required"}}"#))
+    assert platform == Error.Api { status: 401, kind: "authorization_error", message: "API key authentication required", retryable: false }
+    let html = refusal(502, none, std.bytes.of_str("<html>"))
+    assert html == Error.Api { status: 502, kind: "", message: "no reason given", retryable: true }
+}
+
+test "fal's own word on retries wins over the status" {
+    let h = http.ClientHeaders.new()
+    http.ClientHeaders.set(mut h, "x-fal-needs-retry", "0")?
+    http.ClientHeaders.set(mut h, "x-fal-error-type", "request_timeout")?
+    let e = refusal(504, h, std.bytes.of_str(r#"{"detail":"late"}"#))
+    assert e == Error.Api { status: 504, kind: "request_timeout", message: "late", retryable: false }
+}

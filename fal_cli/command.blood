@@ -1,0 +1,120 @@
+namespace fal_cli
+
+/// Run AI models on fal.
+@derive(cli.Command)
+@cli.Command(
+    name: "fal",
+    version: "0.1.0",
+    after_help: "FAL_KEY wins over the key that login saved. Searching and describing models needs no key.",
+)
+enum Command {
+    /// Save an API key on this computer
+    Login,
+    /// Delete the saved API key
+    Logout,
+    /// Show the key in use, its account and the credits
+    @cli.Command(alias: "whoami")
+    Account,
+    /// Search the model catalog
+    Models(ModelsArgs),
+    /// Show what a model takes and returns
+    Model(ModelArgs),
+    /// Show the unit price of a model
+    Price(PriceArgs),
+    /// Estimate what a run would cost, without running it
+    Estimate(EstimateArgs),
+    /// Run a model and wait for its output (this spends money)
+    Run(RunArgs),
+    /// Put a request in the queue and print its id (this spends money)
+    Submit(SubmitArgs),
+    /// Show where a request is, or the account without one
+    Status(StatusArgs),
+    /// Print the output of a request that is done
+    Result(ResultArgs),
+    /// Cancel a request
+    Cancel(CancelArgs),
+    /// Upload a file and print its URL
+    Upload(UploadArgs),
+    /// Show or change who may open a file on fal, or sign its address
+    File(FileCommand),
+    /// Talk to a realtime model over a WebSocket (this spends money)
+    Realtime(RealtimeArgs),
+    /// Use a model that sends video over WebRTC, in a browser page (this spends money)
+    Live(LiveArgs),
+    /// List past requests
+    Requests(RequestsArgs),
+    /// Delete what fal stored of past requests, for good
+    Delete(DeleteArgs),
+    /// Show what the account used and what it cost
+    Usage(UsageArgs),
+    /// Write Blood types for the inputs and outputs of models
+    Types(TypesArgs),
+}
+
+fn dispatch(command: Command) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty }
+    fails { fal.Error } {
+    match command {
+        .Login => login(ask_secretly("API key (hidden): ")?)?,
+        .Logout => {
+            let deleted = delete_credentials()?
+            note(if deleted { "deleted the saved key" } else { "there is no saved key" })
+            EXIT_OK
+        },
+        .Account => account()?,
+        .Models(a) => models(a)?,
+        .Model(a) => model(a)?,
+        .Price(a) => price(a)?,
+        .Estimate(a) => estimate(a)?,
+        .Run(a) => run(a)?,
+        .Submit(a) => submit(a)?,
+        .Status(a) => status(a)?,
+        .Result(a) => result(a)?,
+        .Cancel(a) => cancel(a)?,
+        .Upload(a) => upload(a)?,
+        .File(a) => file(a)?,
+        .Requests(a) => requests(a)?,
+        .Delete(a) => delete(a)?,
+        .Usage(a) => usage(a)?,
+        .Types(a) => types(a)?,
+        .Realtime(_) | .Live(_) => fail bad_input("this command needs a network"),
+    }
+}
+
+/// Like [[fal_cli.dispatch]], with a network for the commands that open a WebSocket.
+fn dispatch_live(command: Command) -> u8
+    needs {
+        http.Client, http.HostLookup, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty
+    } fails { fal.Error } {
+    match command {
+        .Realtime(a) => realtime(a)?,
+        .Live(a) => live(a)?,
+        _ => dispatch(command)?,
+    }
+}
+
+const EXIT_OK: u8 = 0
+const EXIT_FAILED: u8 = 1
+const EXIT_USAGE: u8 = 2
+/// The wait ended before the request did.
+const EXIT_TIMEOUT: u8 = 3
+
+fn exit_code(e: fal.Error) -> u8 {
+    match e {
+        .Invalid { .. } => EXIT_USAGE,
+        .WaitTimeout { .. } => EXIT_TIMEOUT,
+        _ => EXIT_FAILED,
+    }
+}
+
+/// Reports a failure, if there is one, and returns the exit code.
+fn settle(outcome: Result<u8, fal.Error>) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Ok(code) => code,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.describe()}")
+            exit_code(e)
+        },
+    }
+}

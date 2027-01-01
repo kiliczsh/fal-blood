@@ -1,0 +1,39 @@
+namespace fal_cli
+
+const USAGE: str = r#"{"time_series":[{"bucket":"2027-01-01","results":[{"endpoint_id":"a/b","unit":"image","quantity":4,"cost_total":1.25,"currency":"USD"}]},{"bucket":"2027-01-02","results":[{"endpoint_id":"a/b","unit":"image","quantity":1,"cost_total":0.25,"currency":"USD"}]}],"next_cursor":null,"has_more":false}"#
+
+test "usage shows sums, periods or single requests" {
+    provide { std.sys.Tty.Live } {
+        let u = execute(["usage"], [route(.Get, "/v1/models/usage", 200, USAGE)])
+        assert u.code == EXIT_OK && u.out == "a/b\t5.00 image\t1.50 USD\n" && u.err.contains("total 1.50 USD")
+        let d = execute(["usage", "a/b", "--by", "day", "--since", "2027-01-01"], [route(.Get, "/v1/models/usage", 200, USAGE)])
+        assert d.out.contains("2027-01-02\ta/b\t1.00 image\t0.25 USD\n")
+        assert d.requests[0].url.contains("start=2027-01-01&endpoint_id=a%2Fb&timeframe=day")
+        let r = execute(["usage", "--requests"], [route(.Get, "/v1/models/billing-events", 200, r#"{"billing_events":[{"request_id":"r","endpoint_id":"a/b","timestamp":"t","cost_total":0.045}],"next_cursor":null,"has_more":false}"#)])
+        assert r.out == "r\tt\t0.05 USD\ta/b\n" || r.out == "r\tt\t0.04 USD\ta/b\n"
+    }
+}
+
+test "requests follows pages and refuses filters without a model" {
+    provide { std.sys.Tty.Live } {
+        let page = r#"{"items":[{"request_id":"r","endpoint_id":"a/b","started_at":"t","status_code":200,"duration":1.25},{"request_id":"s","endpoint_id":"a/b","started_at":"t"}],"next_cursor":"Mg","has_more":true}"#
+        let r = execute(["requests", "a/b", "-n", "3", "--outcome", "user-error", "--since", "2d"], [route(.Get, "/v1/models/requests/by-endpoint", 200, page)])
+        assert r.code == EXIT_OK && r.out.contains("r\tt\t200\t1.") && r.out.contains("s\tt\trunning\t-\ta/b\n")
+        assert r.requests.len() == 2 && r.requests[1].url.contains("cursor=Mg") && r.requests[0].url.contains("status=user_error")
+        assert execute(["requests", "--since", "2d"], []).code == EXIT_USAGE
+        assert execute(["requests", "a/b", "--since", "yesterday"], []).code == EXIT_USAGE
+    }
+}
+
+test "how long ago becomes a time" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(200_000))
+        let want = std.time.format_rfc3339(std.time.parse_rfc3339("1970-01-01T07:33:20Z")?)
+        assert (time_arg("--since", .Some("2d"))? ?? "") == std.time.format_rfc3339(std.time.add(std.sys.Clock.wall(), std.time.seconds(-172_800))?)
+        assert (time_arg("--since", .Some("48h"))? ?? "") == want
+        for bad in ["0d", "-1d", "d", "2027-13-01", "x"] {
+            let r: Result<Option<str>, fal.Error> = try time_arg("--since", .Some(bad.clone()))
+            assert r is .Err(_)
+        }
+    }
+}

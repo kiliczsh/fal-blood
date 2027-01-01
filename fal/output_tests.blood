@@ -1,0 +1,92 @@
+namespace fal
+
+test "files are found wherever a model puts them" {
+    let out = json(r#"{"images":[{"url":"https://x.test/a.png","content_type":"image/png","width":1}],"video":{"url":"https://x.test/v.mp4","file_name":"v.mp4"},"audio_url":"https://x.test/s.wav","preview_urls":["https://x.test/p.jpg"],"prompt":"see https://x.test/no.png","homepage":"https://x.test/no","seed":7}"#)?
+    let files = files_of(out)
+    assert std.text.join([f.at.clone() for f in files], " ") == "images.0 video audio_url preview_urls.0"
+    assert files[0].mime == "image/png" && files[1].name == "v.mp4"
+    assert files_of(json(r#"{"output":"text"}"#)?).is_empty()
+}
+
+fn named(name: str, url: str, mime: str) -> str {
+    File { at: "x", url: url.clone(), mime: mime.clone(), name: name.clone() }.safe_name()
+}
+
+test "a name from the answer cannot leave the folder" {
+    assert named("../../.ssh/keys", "", "") == "keys.bin"
+    assert named("..", "", "") == "output.bin"
+    assert named(".zshrc", "", "") == "zshrc.bin"
+    assert named("a b\"\n.png", "", "") == "a_b__.png"
+    assert named("", "https://x.test/f/a.png?sig=/../b", "") == "a.png"
+    assert named("", "https://x.test/f/abc", "image/webp") == "abc.webp"
+    assert named("", "https://x.test", "") == "output.bin"
+    assert named("", "data:image/jpeg;base64,AA==", "") == "output.jpg"
+}
+
+test "a download never replaces a file, gets no key and leaves no half file" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test,
+        http.Client.Stub(api([reply(.Get, "/a.png", 200, "NEW"), reply(.Get, "/gone.png", 404, "no")]))
+    } {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.write("out/a.png", std.bytes.of_str("OLD"))?
+        let f = File { at: "", url: "https://x.test/a.png", mime: "", name: "" }
+        assert download(f, "out")? == "out/a-1.png"
+        assert std.sys.Fs.read_text("out/a.png")? == "OLD"
+        assert std.sys.Fs.read_text("out/a-1.png")? == "NEW"
+        assert !http.ClientStubCtrl.requests()[0].headers.contains("authorization")
+        let gone: Result<str, Error> = try download(File { at: "", url: "https://x.test/gone.png", mime: "", name: "" }, "out")
+        assert gone is .Err(_)
+        // Nothing is left of it, and no unfinished file of the others.
+        assert std.sys.Fs.list("out")?.len() == 2
+        let data = File { at: "", url: "data:text/plain;base64,aGk=", mime: "", name: "" }
+        assert std.sys.Fs.read_text(download(data, "out")?)? == "hi"
+    }
+}
+
+fn ranged(status: u16, range: str, body: str) -> http.ClientStubConfig {
+    let headers = http.ClientHeaders.new()
+    if !range.is_empty() { http.ClientHeaders.set(mut headers, "content-range", range) ?? () }
+    api([http.StubRoute.ok(.Get, http.StubMatch.Any, status, headers, std.bytes.of_str(body))])
+}
+
+test "a download goes on where it broke off" {
+    let f = File { at: "", url: "https://x.test/f/v.mp4?sig=1", mime: "", name: "" }
+    let partial = partial_path("out", f)
+    // A new signature is still the same file.
+    assert partial == partial_path("out", File { url: "https://x.test/f/v.mp4?sig=2", ..f.clone() })
+    assert partial != partial_path("out", File { url: "https://x.test/g/v.mp4", ..f.clone() })
+    for (status, range, body) in [(206u16, "bytes 3-5/6", "DEF"), (200u16, "", "ABCDEF")] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(ranged(status, range, body)) } {
+            std.sys.Fs.make_dir_all("out")?
+            std.sys.Fs.write(partial, std.bytes.of_str("ABC"))?
+            assert download(f, "out")? == "out/v.mp4"
+            assert std.sys.Fs.read_text("out/v.mp4")? == "ABCDEF"
+            assert !std.sys.Fs.exists(partial)?
+            assert (http.ClientStubCtrl.requests()[0].headers.get("range") ?? "") == "bytes=3-"
+        }
+    }
+}
+
+test "what arrived survives a refusal, and a wrong range never gets mixed in" {
+    let f = File { at: "", url: "https://x.test/f/v.mp4", mime: "", name: "" }
+    for (status, range, kept, tries) in [(503u16, "", "ABC", 5u64), (404u16, "", "ABC", 1u64)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(ranged(status, range, "X")) } {
+            std.sys.Fs.make_dir_all("out")?
+            std.sys.Fs.write(partial_path("out", f), std.bytes.of_str("ABC"))?
+            let r: Result<str, Error> = try download(f, "out")
+            assert r is .Err(_)
+            assert std.sys.Fs.read_text(partial_path("out", f))? == kept
+            assert http.ClientStubCtrl.request_count() == tries
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, http.Client.Stub(ranged(206, "bytes 1-5/6", "BCDEF")) } {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.write(partial_path("out", f), std.bytes.of_str("ABC"))?
+        let r: Result<str, Error> = try download(f, "out")
+        assert r is .Err(_)
+        // The second try starts over, without asking for a range.
+        assert http.ClientStubCtrl.requests()[1].headers.get("range") is .None
+        assert !std.sys.Fs.exists("out/v.mp4")?
+    }
+}

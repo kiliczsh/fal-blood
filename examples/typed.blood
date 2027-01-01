@@ -1,0 +1,36 @@
+namespace examples
+
+fn draw(client: fal.Client, prompt: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { fal.Error } {
+    let input = FluxSchnellInput { prompt: prompt.clone(), image_size: .Some(.Square), num_images: .Some(1) }
+    let output = input.run(client, fal.SubmitOptions {}, fal.WaitOptions {})?
+    let files = fal.files_of(output.raw)
+    if files.is_empty() { fail fal.Error.Invalid { message: "the model made no picture" } }
+    fal.download(files[0], "pictures")?
+}
+
+/// Draws a picture with typed inputs. This spends money. Start it with
+/// `blood run examples.main -- "a red koala"` and a key in `FAL_KEY`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let key = std.sys.Env.var_non_empty("FAL_KEY") ?? ""
+        if args.len() != 1 || key.is_empty() {
+            std.sys.Stdio.eprintln("set FAL_KEY and say what to draw")
+            return 2
+        }
+        provide {
+            std.tasks.PoolTasks, http.DnsLookup, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live,
+            http.Client.Live
+        } {
+            try {
+                std.sys.Stdio.eprintln("saved ${draw(fal.Client.new(key), args[0])?}")
+                0
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln(e.describe())
+                    1
+                },
+            }
+        }
+    }
+}

@@ -1,0 +1,195 @@
+namespace fal_cli
+
+test "run prints addresses, the whole output, or saves the files" {
+    provide { std.sys.Tty.Live } {
+        let plain = execute(["run", "a/b", "-p", "hi", "-i", "n:=2"], queue(ONE_IMAGE))
+        assert plain.code == EXIT_OK && plain.out == "https://x.test/f/a.png\n"
+        assert plain.err.contains("request r-1")
+        assert body_of(plain.requests[0]) == r#"{"prompt":"hi","n":2}"#
+
+        let json = execute(["run", "a/b", "--json"], queue(ONE_IMAGE))
+        assert json.out.contains("\"seed\": 7")
+
+        let saved = execute(["run", "a/b", "-o", "out"], queue(ONE_IMAGE))
+        assert saved.code == EXIT_OK && saved.out == "out/a.png\n"
+        assert saved.files.len() == 1
+
+        let text = execute(["run", "a/b"], queue(r#"{"output":"hello"}"#))
+        assert text.out.contains("\"output\": \"hello\"")
+    }
+}
+
+test "a download that fails still shows the paid output" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["run", "a/b", "-o", "out"], queue(r#"{"images":[{"url":"https://x.test/gone.png"}]}"#))
+        assert r.code == EXIT_FAILED
+        assert r.out.contains("https://x.test/gone.png")
+    }
+}
+
+test "a wait that ends early says how to go on" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["run", "a/b", "--timeout", "2"], [
+            route(.Post, "/a/b", 200, r#"{"request_id":"r-1"}"#),
+            route(.Get, "/a/b/requests/r-1/status", 202, r#"{"status":"IN_QUEUE","request_id":"r-1","queue_position":4}"#),
+        ])
+        assert r.code == EXIT_TIMEOUT
+        assert r.err.contains("queued, 4 ahead") && r.err.contains("fal status a/b r-1")
+    }
+}
+
+const TWO_INPUTS: str = r#"{"info":{},"components":{"schemas":{}},"paths":{"/a/b":{"post":{"requestBody":{"content":{"application/json":{"schema":{"properties":{"image_url":{"type":"string"},"image_urls":{"type":"array","items":{"type":"string"}}}}}}}}}}}"#
+
+fn with_uploads() -> Vec<http.StubRoute> {
+    let out = queue("{}")
+    out.push(route(.Get, "/api/openapi/queue/openapi.json", 200, TWO_INPUTS))
+    out.push(route(.Post, "/storage/upload/initiate", 200, r#"{"upload_url":"https://up.test/s","file_url":"https://x.test/u"}"#))
+    out.push(route(.Put, "/s", 200, ""))
+    out
+}
+
+test "files are uploaded and passed the way the input takes them" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["submit", "a/b", "-f", "image_url=a.png", "-f", "image_urls=b.png"], with_uploads())
+        assert r.code == EXIT_OK && r.out == "r-1\n"
+        // Two uploads of two calls, and the request.
+        assert r.requests.len() == 5
+        assert body_of(r.requests[4]) == r#"{"image_url":"https://x.test/u","image_urls":["https://x.test/u"]}"#
+    }
+}
+
+test "a bad call spends nothing" {
+    provide { std.sys.Tty.Live } {
+        let calls: Vec<Vec<str>> = [
+            ["run", "flux"],
+            ["run", "a/b", "-i", "oops"],
+            ["run", "a/b", "-f", "image_url=nope.png"],
+            ["run", "a/b", "-f", "image_url=a.png", "-i", "image_url=x"],
+            ["run", "a/b", "-f", "other=a.png"],
+            ["run", "a/b", "-f", "image_url=a.png", "-f", "image_url=b.png"],
+            ["submit", "a/b", "--start-timeout", "0"],
+        ]
+        for args in calls {
+            let r = execute(args.clone(), with_uploads())
+            assert r.code == EXIT_USAGE
+            for q in r.requests { assert q.method == .Get }
+        }
+        assert execute(["run", "a/b", "--stream", "--json"], []).code == 99
+        assert execute(["run"], []).code == 99
+    }
+}
+
+test "submit passes on its options" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["submit", "a/b", "--input-json", "@in.json", "--webhook", "https://h.test/", "--low-priority", "--start-timeout", "30"], queue("{}"))
+        assert r.code == EXIT_OK
+        assert r.requests[0].url.ends_with("?fal_webhook=https%3A%2F%2Fh.test%2F")
+        assert r.requests[0].headers.contains("x-fal-queue-priority") && r.requests[0].headers.contains("x-fal-request-start-timeout")
+        assert body_of(r.requests[0]) == r#"{"a":1}"#
+    }
+}
+
+test "a stream prints a line for each event" {
+    provide { std.sys.Tty.Live } {
+        let headers = http.ClientHeaders.new()
+        http.ClientHeaders.set(mut headers, "content-type", "text/event-stream")?
+        let r = execute(["run", "a/b", "-s"], [
+            http.StubRoute.ok(.Post, http.StubMatch.Exact { path: "/a/b/stream" }, 200, headers, std.bytes.of_str("data: {\"n\":1}\n\ndata: {\"n\":2}\n\n")),
+        ])
+        assert r.code == EXIT_OK && r.out == "{\"n\":1}\n{\"n\":2}\n"
+    }
+}
+
+test "a direct run skips the queue and passes on its options" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["run", "a/b", "-d", "--expires", "60", "--no-store", "--no-fallback", "--hint", "h", "--start-timeout", "5"], [
+            http.StubRoute.text(.Post, http.StubMatch.Url { url: "https://fal.run/a/b" }, 200, ONE_IMAGE),
+        ])
+        assert r.code == EXIT_OK && r.out == "https://x.test/f/a.png\n"
+        assert r.requests.len() == 1
+        let h = r.requests[0].headers.clone()
+        assert (h.get("x-fal-object-lifecycle-preference") ?? "").contains(":60}")
+        assert (h.get("x-fal-store-io") ?? "") == "0" && (h.get("x-fal-runner-hint") ?? "") == "h"
+        assert h.contains("x-app-fal-disable-fallback") && h.contains("x-fal-request-start-timeout")
+    }
+}
+
+test "queued runs pass on the same options and tell how to stop" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["run", "a/b", "--expires", "60", "--no-store", "--no-retry"], queue(ONE_IMAGE))
+        assert r.code == EXIT_OK && r.err.contains("fal cancel a/b r-1")
+        let h = r.requests[0].headers.clone()
+        assert h.contains("x-fal-no-retry") && h.contains("x-fal-store-io") && h.contains("x-fal-object-lifecycle-preference")
+        let s = execute(["submit", "a/b", "--max-queue", "3", "--no-retry"], queue(ONE_IMAGE))
+        assert s.requests[0].url.ends_with("?fal_max_queue_length=3") && s.requests[0].headers.contains("x-fal-no-retry")
+    }
+}
+
+test "a start that broke off warns about the cost and is not repeated" {
+    provide { std.sys.Tty.Live } {
+        let calls: Vec<Vec<str>> = [["run", "a/b"], ["run", "a/b", "-d"], ["run", "a/b", "-s"], ["submit", "a/b"]]
+        for args in calls {
+            let r = execute(args, [])
+            assert r.code == EXIT_FAILED && r.err.contains("may be charged") && r.requests.len() == 1
+        }
+    }
+}
+
+test "options that do nothing together are refused" {
+    provide { std.sys.Tty.Live } {
+        for extra in [["-d", "-s"], ["-d", "--logs"], ["-d", "--no-retry"], ["-s", "--no-store"]] {
+            assert execute(["run", "a/b", extra[0].clone(), extra[1].clone()], []).code == 99
+        }
+        assert execute(["run", "a/b", "-d", "--timeout", "5"], []).code == 99
+        assert execute(["run", "a/b", "--expires", "0"], []).code == EXIT_USAGE
+        assert execute(["upload", "a.png", "--expires", "0"], []).code == EXIT_USAGE
+    }
+}
+
+const STRICT: str = r#"{"info":{"x-fal-metadata":{"endpointId":"a/b"}},"components":{"schemas":{}},"paths":{"/a/b":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"n":{"type":"integer","maximum":4},"image_urls":{"type":"array","maxItems":1,"items":{"type":"string"}}}}}}}}}}}"#
+
+fn strict() -> Vec<http.StubRoute> {
+    let out = with_uploads()
+    let routes: Vec<http.StubRoute> = [route(.Get, "/api/openapi/queue/openapi.json", 200, STRICT)]
+    for r in out { routes.push(r.clone()) }
+    routes
+}
+
+test "an input that the schema rules out is refused before anything is sent" {
+    provide { std.sys.Tty.Live } {
+        for command in ["run", "submit"] {
+            let r = execute([command.clone(), "a/b", "-i", "promt=x", "-i", "n:=9", "-f", "image_urls=a.png", "-f", "image_urls=b.png"], strict())
+            assert r.code == EXIT_USAGE && r.requests.is_empty()
+            for part in ["prompt is missing", "did you mean prompt?", "n must be at most 4, not 9", "image_urls must have at most 1 items", "--no-check"] {
+                assert r.err.contains(part)
+            }
+        }
+        let forced = execute(["submit", "a/b", "-i", "promt=x", "--no-check"], strict())
+        assert forced.code == EXIT_OK && forced.requests.len() == 1
+        assert execute(["submit", "a/b", "-p", "x", "-i", "n=3"], strict()).code == EXIT_OK
+    }
+}
+
+test "a model without a public schema still runs" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["run", "a/b", "-i", "x=y"], queue(ONE_IMAGE))
+        assert r.code == EXIT_OK && r.err.contains("the input was not checked")
+    }
+}
+
+const NESTED: str = r#"{"info":{"x-fal-metadata":{"endpointId":"a/b"}},"components":{"schemas":{}},"paths":{"/a/b":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"elements":{"type":"array","items":{"type":"object","properties":{"front":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}}}}}}}}}}}}}}"#
+
+test "files go into nested inputs" {
+    provide { std.sys.Tty.Live } {
+        let routes: Vec<http.StubRoute> = [route(.Get, "/api/openapi/queue/openapi.json", 200, NESTED)]
+        for r in with_uploads() { routes.push(r.clone()) }
+        let r = execute(["submit", "a/b", "-f", "elements.0.front=a.png", "-f", "elements.0.refs=b.png", "-i", "elements.1.front=u"], [x.clone() for x in routes])
+        // The text comes first, and item 1 cannot be there before item 0.
+        assert r.code == EXIT_USAGE && r.requests.is_empty()
+        let ok = execute(["submit", "a/b", "-f", "elements.0.front=a.png", "-f", "elements.0.refs=b.png"], [x.clone() for x in routes])
+        assert ok.code == EXIT_OK
+        assert body_of(ok.requests[4]) == r#"{"elements":[{"front":"https://x.test/u","refs":["https://x.test/u"]}]}"#
+        let typo = execute(["submit", "a/b", "-f", "elements.0.frnt=a.png"], [x.clone() for x in routes])
+        assert typo.code == EXIT_USAGE && typo.err.contains("did you mean front?")
+    }
+}

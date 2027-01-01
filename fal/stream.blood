@@ -1,0 +1,89 @@
+namespace fal
+
+/// Streams last as long as the server sends something, keep-alive comments included.
+const STREAM_TIMEOUT: http.ClientTimeout = http.ClientTimeout { headers_ms: 600_000, total_ms: 0, idle_ms: 600_000 }
+const CHUNK_BYTES: u64 = 65_536
+
+/// Sends `req` and hands the JSON of each server-sent event to `on_event` until it returns `false`
+/// or the stream ends.
+priv fn stream_events(c: Client, move req: http.ClientRequest, on_event: |std.json.Value| -> bool fails E)
+    needs { http.Client } fails { Error, E } {
+    let ready = with_header(authorize(c, move req)?, "accept", "text/event-stream")?.with_timeout(STREAM_TIMEOUT)
+    let opened = http.Client.open(ready) catch { e => fail transport(e) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.BodyHandle.close_quiet(move body)
+    let ok = status >= 200 && status <= 299
+    let is_stream = ok && (headers.get("content-type") ?? "").starts_with("text/event-stream")
+    let whole = std.bytes.Bytes.new()
+    let parser = http.SseParser.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, CHUNK_BYTES) catch { e => fail transport(e) }
+        if is_stream {
+            let at: u64 = 0
+            loop {
+                let next = http.SseParser.step(mut parser, chunk.data, mut at) catch {
+                    _ => fail Error.Decode { status, message: "the event stream is malformed" }
+                }
+                let .Some(event) = next else { break }
+                if event.data.is_empty() { continue }
+                let data = std.json.Value.parse(event.data) catch {
+                    _ => fail Error.Decode { status, message: "an event of the stream is not JSON" }
+                }
+                if event.event == "error" { fail refusal(status, headers, std.bytes.of_str(event.data)) }
+                if !on_event(data)? { return }
+            }
+        } else {
+            whole.push_bytes(chunk.data)
+            if whole.len() > MAX_ANSWER_BYTES { fail Error.Decode { status, message: "the answer is too large" } }
+        }
+        if chunk.done { break }
+    }
+    if is_stream { return }
+    if !ok { fail refusal(status, headers, whole.view_of()) }
+    // A model that has nothing to stream may answer at once.
+    let _ = on_event(parse_body(status, whole.view_of())?)?
+}
+
+/// Runs a model that has a `/stream` path and hands over each event as it comes. What an event
+/// holds depends on the model; the last one usually is the whole output. This spends money.
+///
+/// Streams bypass the queue, so nothing repeats a broken one.
+pub fn Client.stream(
+    c: Client,
+    endpoint: Endpoint,
+    input: std.json.Value,
+    options: CallOptions,
+    on_event: |std.json.Value| -> () fails E,
+) needs { http.Client } fails { Error, E } {
+    let path = endpoint.to_text()
+    if !path.ends_with("/stream") { path.push("/stream") }
+    let req = with_call_options(model_request("${c.hosts.run}/$path", input)?, options)?
+    stream_events(c, move req) { event => on_event(event)?; true }?
+}
+
+/// Follows a request through one open connection instead of polling. Returns the last status,
+/// which is not done if the connection ended early: [[fal.Client.wait]] can take over then.
+pub fn Client.watch(c: Client, r: Request, logs: bool, on_status: |Status| -> () fails E) -> Option<Status>
+    needs { http.Client } fails { Error, E } {
+    let url = "${request_url(c, r)}/status/stream"
+    if logs { url = with_param(url, "logs", "1") }
+    let last: Option<Status> = .None
+    stream_events(c, http.ClientRequest.get(url)) { event =>
+        let s = read_status(event)?
+        on_status(s)?
+        let going = !s.is_done()
+        last = .Some(s)
+        going
+    }?
+    last
+}
+
+/// Runs a model over one connection that stays open until the output is there. This spends money.
+///
+/// It bypasses the queue: fal repeats nothing, and a lost connection loses the output. Prefer
+/// [[fal.Client.subscribe]] for anything slower than a few seconds.
+pub fn Client.run(c: Client, endpoint: Endpoint, input: std.json.Value, options: CallOptions) -> std.json.Value
+    needs { http.Client } fails { Error } {
+    let req = with_call_options(model_request("${c.hosts.run}/${endpoint.to_text()}", input)?, options)?
+    send(c, req.with_timeout(http.ClientTimeout { headers_ms: 3_600_000, total_ms: 3_600_000, idle_ms: 600_000 }))?
+}

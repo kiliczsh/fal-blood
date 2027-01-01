@@ -1,0 +1,36 @@
+namespace fal
+
+test "the queue address drops the path but keeps a namespace" {
+    assert Endpoint.parse("fal-ai/flux/dev/image-to-image")?.app() == "fal-ai/flux"
+    assert Endpoint.parse("xai/tts")?.app() == "xai/tts"
+    assert Endpoint.parse("workflows/me/mine/run")?.app() == "workflows/me/mine"
+    assert Endpoint.parse("comfy/me/mine")?.to_text() == "comfy/me/mine"
+}
+
+test "anything else is refused" {
+    for bad in ["", "flux", "a//b", "/a/b", "a/b/", "a/../b", "https://fal.run/a/b", "a/b?x=1", "a/b c", "workflows/me"] {
+        let r: Result<Endpoint, Error> = try Endpoint.parse(bad)
+        assert r is .Err(_)
+    }
+    for bad in ["", "..", "a/b", "a?b"] {
+        let r: Result<Request, Error> = try Request.new(schnell()?, bad)
+        assert r is .Err(_)
+    }
+}
+
+fn placed(start: str, path: str) -> str fails { Error, std.json.Bad } { put_path(json(start)?, path, json_text("v"))?.encode() }
+
+test "a path reaches into objects and lists, and replaces nothing" {
+    assert placed("{}", "a")? == r#"{"a":"v"}"#
+    assert placed(r#"{"a":{"x":1}}"#, "a.b.c")? == r#"{"a":{"x":1,"b":{"c":"v"}}}"#
+    assert placed(r#"{"k":1}"#, "els.0.image_url")? == r#"{"k":1,"els":[{"image_url":"v"}]}"#
+    assert placed(r#"{"els":[{"a":1}]}"#, "els.0.b")? == r#"{"els":[{"a":1,"b":"v"}]}"#
+    assert placed(r#"{"els":["x"]}"#, "els.1")? == r#"{"els":["x","v"]}"#
+    for (start, path) in [
+        (r#"{"a":1}"#, "a"), (r#"{"a":"x"}"#, "a.b"), (r#"{"els":["x"]}"#, "els.0"), (r#"{"els":["x"]}"#, "els.2"),
+        (r#"{"els":["x"]}"#, "els.name"), ("{}", "els.1"), ("{}", "a..b"), ("{}", ""), (r#"{"a":{"b":1}}"#, "a"),
+    ] {
+        let r: Result<std.json.Value, Error> = try put_path(json(start)?, path, json_text("v"))
+        assert r is .Err(_)
+    }
+}

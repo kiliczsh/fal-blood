@@ -1,0 +1,39 @@
+namespace fal
+
+const FLUX: str = "/fal-ai/flux/requests/r-1"
+
+fn reply(method: http.Method, path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, http.StubMatch.Exact { path: path.clone() }, status, body)
+}
+
+fn api(move routes: Vec<http.StubRoute>) -> http.ClientStubConfig { http.ClientStubConfig { routes } }
+
+fn sse(method: http.Method, path: str, body: str) -> http.ClientStubConfig {
+    let headers = http.ClientHeaders.new()
+    http.ClientHeaders.set(mut headers, "content-type", "text/event-stream; charset=utf-8") ?? ()
+    http.ClientStubConfig {
+        routes: [http.StubRoute.ok(method, http.StubMatch.Exact { path: path.clone() }, 200, headers, std.bytes.of_str(body))],
+        chunk_size: 7,
+    }
+}
+
+fn sent_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } => data.clone(),
+        .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+fn schnell() -> Endpoint fails { Error } { Endpoint.parse("fal-ai/flux/schnell")? }
+
+fn request() -> Request fails { Error } { Request.new(schnell()?, "r-1")? }
+
+fn hi() -> std.json.Value {
+    let o = std.json.object()
+    put_text(mut o, "prompt", "hi")
+    std.json.ObjectBuilder.finish(move o)
+}
+
+fn json(s: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(s)? }

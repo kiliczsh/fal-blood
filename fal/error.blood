@@ -1,0 +1,85 @@
+namespace fal
+
+/// Everything an SDK call can fail with.
+@derive(std.Eq)
+pub enum Error {
+    /// fal answered and refused the call, or the model failed.
+    Api {
+        status: u16,
+        /// fal's machine-readable reason, such as `runner_disconnected` or
+        /// `content_policy_violation`. Empty when fal gave none.
+        kind: str,
+        message: str,
+        /// Whether fal says that the same call can succeed later.
+        retryable: bool,
+    },
+    /// The request did not complete, so its outcome is unknown.
+    Transport { message: str },
+    /// The answer was not what the API documents.
+    Decode { status: u16, message: str },
+    /// The call was refused locally, before anything was sent.
+    Invalid { message: str },
+    /// The wait ended first. The request goes on: wait for it again, do not submit it again.
+    WaitTimeout { request: str, status: str },
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Api { status, kind, message, .. } => {
+            let reason = if kind.is_empty() { "" } else { "$kind, " }
+            "fal refused the request: $message (${reason}HTTP $status)"
+        },
+        .Transport { message } => "request failed: $message",
+        .Decode { status, message } => "unexpected answer from fal (HTTP $status): $message",
+        .Invalid { message } => message.clone(),
+        .WaitTimeout { request, status } => "request $request is not finished ($status)",
+    }
+}
+
+priv fn invalid(message: str) -> Error { Error.Invalid { message: message.clone() } }
+
+/// Where a validation error is, such as `image_size.width`, without the leading `body`.
+priv fn location(e: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for p in texts(e, "loc") {
+        if !(parts.is_empty() && p == "body") { parts.push(p.clone()) }
+    }
+    std.text.join(parts, ".")
+}
+
+/// Reads the three shapes of fal's errors: `{detail: "..."}`, `{detail: [{loc, msg, type}]}` and
+/// the Platform API's `{error: {type, message}}`.
+priv fn refusal(status: u16, headers: http.ClientHeaders, body: [u8]) -> Error {
+    let v = std.json.Value.parse_bytes(body) ?? std.json.Value.Null
+    let kind = headers.get("x-fal-error-type") ?? ""
+    if kind.is_empty() { kind = text(v, "error_type") }
+    if kind.is_empty() { kind = text(v, "type") }
+    let message = text(v, "detail")
+    let lines: Vec<str> = []
+    for e in members(v, "detail") {
+        let at = location(e)
+        let msg = text(e, "msg")
+        lines.push(if at.is_empty() { msg } else { "$at: $msg" })
+        if kind.is_empty() { kind = text(e, "type") }
+    }
+    if lines.len() > 0 { message = std.text.join(lines, "; ") }
+    if v.get_view("error") is .Some(e) {
+        if e.is_object() {
+            message = text(e, "message")
+            if kind.is_empty() { kind = text(e, "type") }
+        } else if message.is_empty() {
+            message = text(v, "error")
+        }
+    }
+    if message.is_empty() { message = text(v, "status") }
+    if message.is_empty() { message = "no reason given" }
+    let retryable = match headers.get("x-fal-needs-retry") {
+        .Some(flag) => flag == "1" || flag == "true",
+        .None => is_transient(status),
+    }
+    Error.Api { status, kind, message, retryable }
+}
+
+priv fn is_transient(status: u16) -> bool {
+    status == 429 || status == 502 || status == 503 || status == 504
+}

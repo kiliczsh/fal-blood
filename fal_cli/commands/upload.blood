@@ -1,0 +1,20 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct UploadArgs {
+    /// The file to upload
+    @cli.Command(positional: true, complete: "files")
+    file: str
+    /// Delete the file after this many seconds
+    @cli.Command(value_name: "SECONDS")
+    expires: Option<u64>
+    /// Let nobody else open the file; fal otherwise opens it to everyone with the address
+    private: bool
+}
+
+fn upload(a: UploadArgs) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    if a.expires is .Some(s) { if s == 0 { fail bad_input("--expires must be at least 1") } }
+    say(upload_file(connect()?, a.file, fal.UploadOptions { expires_s: a.expires, access: private_access(a.private) })?)?
+    EXIT_OK
+}

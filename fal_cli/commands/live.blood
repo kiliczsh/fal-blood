@@ -1,0 +1,117 @@
+namespace fal_cli
+
+@derive(cli.Command)
+struct LiveArgs {
+    /// The model, such as decart/lucy-2-6/realtime
+    @cli.Command(positional: true)
+    model: str
+    /// The prompt; the page can change it
+    @cli.Command(short: "p")
+    prompt: Option<str>
+    /// An input: KEY=TEXT, or KEY:=JSON for a number, boolean or list; a.b reaches into an object and a.0 into a list; repeatable
+    @cli.Command(short: "i", value_name: "KEY=VALUE")
+    input: Vec<str>
+    /// A local file to send inside the input, such as reference_image_url=me.jpg; repeatable
+    @cli.Command(short: "f", value_name: "KEY=PATH")
+    file: Vec<str>
+    /// Use the input without comparing it with the schema of the model first
+    no_check: bool
+    /// Seconds after which a session stops by itself
+    max_seconds: u64 = 60
+    /// Port of the page; any free one without it
+    port: Option<u16>
+    /// Only print the address of the page
+    no_open: bool
+}
+
+/// What the page needs to know. It never holds the key.
+fn live_config(endpoint: fal.Endpoint, input: std.json.Value, max_seconds: u64, price: Option<fal.Price>) -> str {
+    let out = std.json.object()
+    fal.put_text(mut out, "model", endpoint.to_text())
+    out.push("input", input)
+    out.push("max_seconds", std.json.Value.from_u64(max_seconds))
+    // Only a price by the second can be counted along.
+    let by_time = if price is .Some(p) { p.unit.contains("second") } else { false }
+    out.push("price", if price is .Some(p) { if by_time { fal.json_float(p.amount) } else { .Null } } else { .Null })
+    fal.put_text(mut out, "currency", if price is .Some(p) { p.currency.clone() } else { "" })
+    fal.put_text(mut out, "unit", "second")
+    std.json.ObjectBuilder.finish(move out).encode()
+}
+
+fn plain(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()) }
+
+/// Serves the page to this computer only. Any website and any program here can reach the port, so
+/// a request must name the secret folder, come for this host, and from no other site.
+layer LiveApp(client: fal.Client, endpoint: fal.Endpoint, config: str, secret: str, host: str): http.App
+    needs { http.Client } {
+    fn routes(mut _b: http.RouterBuilder) {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let base = "/$secret/"
+        if (req.header("host") ?? "") != host || !path.starts_with(base) { return plain(404, "not found") }
+        if req.header("origin") is .Some(origin) { if origin != "http://$host" { return plain(403, "wrong origin") } }
+        let name = path[base.len()..].clone()
+        let answer = match (name, req.method()) {
+            ("", .Get) => http.Response.text(200, LIVE_PAGE.clone()).with_content_type("text/html; charset=utf-8")
+                .with_header("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss://fal.run; media-src blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"),
+            ("config", .Get) => http.Response.text(200, config.clone()).with_content_type("application/json"),
+            ("token", .Post) => {
+                // A plain form of another site cannot set a header of its own.
+                if req.header("x-fal-live") is .None { return plain(403, "wrong request") }
+                let url: Result<str, fal.Error> = try client.realtime_address(endpoint, fal.RealtimeOptions {})
+                match url {
+                    .Ok(address) => {
+                        let out = std.json.object()
+                        fal.put_text(mut out, "url", address)
+                        http.Response.text(200, std.json.ObjectBuilder.finish(move out).encode()).with_content_type("application/json")
+                    },
+                    .Err(e) => plain(502, e.describe()),
+                }
+            },
+            _ => plain(404, "not found"),
+        }
+        answer.with_header("cache-control", "no-store").with_header("referrer-policy", "no-referrer")
+            .with_header("x-content-type-options", "nosniff")
+    }
+}
+
+fn open_browser(url: str) -> bool needs { std.sys.Process } {
+    let program = if std.os.linux() { "xdg-open" } else { "open" }
+    try { let _ = std.sys.Process.run(std.sys.Command { args: [url.clone()], ..std.sys.command(program) })?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+}
+
+fn live(a: LiveArgs) -> u8
+    needs {
+        http.Client, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs,
+        std.sys.Stdio
+    } fails { fal.Error } {
+    let endpoint = fal.Endpoint.parse(a.model)?
+    if a.max_seconds == 0 || a.max_seconds > 3_600 { fail bad_input("--max-seconds must be between 1 and 3600") }
+    let given = Inputs { prompt: a.prompt.clone(), input: a.input.clone(), file: a.file.clone(), json: .None }
+    let input = embed_files(build_input(given)?, a.file)?
+    let client = connect()?
+    if !a.no_check { if schema_if_possible(endpoint) is .Some(s) { check_input(s, input)? } }
+    let price: Option<fal.Price> = try client.price(endpoint)
+    let secret = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail bad_input("there are no random numbers") })
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(a.port ?? 0), std.sys.ListenOptions {}) catch {
+        _ => fail bad_input("cannot listen on port ${a.port ?? 0}; choose another with --port")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => fail bad_input("cannot read the port of the page") }
+    let host = "127.0.0.1:$port"
+    let url = "http://$host/$secret/"
+    say(url)?
+    note(match price {
+        .Some(p) => "the model costs ${amount(p.amount, p.currency)} per ${p.unit} once you press Start",
+        .None => "the model costs money once you press Start; see https://fal.ai/models/${endpoint.to_text()}",
+    })
+    note("keep this running; Ctrl-C ends the session")
+    if !a.no_open && !open_browser(url) { note("fal: no browser opened; open the address yourself") }
+    provide { LiveApp(client, endpoint, live_config(endpoint, input, a.max_seconds, price), secret, host) } {
+        http.serve_on(listener, http.ServeOptions {}, { _now => http.TickAction.Continue }) catch {
+            _ => fail bad_input("the page stopped working")
+        }
+    }
+    EXIT_OK
+}

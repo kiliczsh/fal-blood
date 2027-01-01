@@ -1,0 +1,28 @@
+namespace fal_cli
+
+test "models follows pages up to the limit" {
+    provide { std.sys.Tty.Live } {
+        let page = r#"{"models":[{"endpoint_id":"a/b","metadata":{"display_name":"B","category":"c"}},{"endpoint_id":"a/c","metadata":{"display_name":"C","category":"c"}}],"next_cursor":"Mg","has_more":true}"#
+        let r = execute(["models", "x", "-n", "3"], [route(.Get, "/v1/models", 200, page)])
+        assert r.code == EXIT_OK && r.out == "a/b\tc\tB\na/c\tc\tC\na/b\tc\tB\n"
+        assert r.requests.len() == 2 && r.requests[1].url.contains("cursor=Mg")
+    }
+}
+
+test "prices and estimates are readable" {
+    provide { std.sys.Tty.Live } {
+        let p = execute(["price", "a/b"], [route(.Get, "/v1/models/pricing", 200, r#"{"prices":[{"endpoint_id":"a/b","unit_price":0.003,"unit":"megapixels","currency":"USD"}]}"#)])
+        assert p.out == "0.003000 USD per megapixels\n"
+        let e = execute(["estimate", "a/b", "-p", "x"], [route(.Post, "/v1/models/pricing/estimate", 200, r#"{"confidence":"exact","cost_total":"1.250000000","items":[]}"#)])
+        assert e.code == EXIT_OK && e.out == "1.25 USD (exact)\n"
+        let n = execute(["estimate", "a/b"], [route(.Post, "/v1/models/pricing/estimate", 200, r#"{"confidence":"unavailable","cost_total":null,"items":[]}"#)])
+        assert n.code == EXIT_FAILED && n.out == ""
+    }
+}
+
+test "upload prints the address" {
+    provide { std.sys.Tty.Live } {
+        let r = execute(["upload", "a.png", "--expires", "60"], with_uploads())
+        assert r.code == EXIT_OK && r.out == "https://x.test/u\n"
+    }
+}

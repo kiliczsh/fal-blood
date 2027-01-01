@@ -1,0 +1,145 @@
+namespace fal
+
+// This is the flow of fal's own JavaScript client. fal's API reference does not describe it.
+
+/// Files larger than this go up in parts.
+const SINGLE_UPLOAD_BYTES: u64 = 94_371_840
+const PART_BYTES: u64 = 10_485_760
+const PART_ATTEMPTS: u64 = 3
+/// Parts in flight, and in memory, at once.
+const PARALLEL_PARTS: u64 = 4
+const UPLOAD_TIMEOUT: http.ClientTimeout = http.ClientTimeout { headers_ms: 600_000, total_ms: 1_800_000, idle_ms: 120_000 }
+
+pub struct UploadOptions {
+    /// Delete the file after this many seconds. The account's setting decides otherwise.
+    pub expires_s: Option<u64> = .None,
+    /// Who may open the file. The account's setting decides otherwise, and then mostly everyone.
+    pub access: Option<FileAccess> = .None,
+}
+
+priv struct Slot { upload_url: str, file_url: str }
+
+priv fn mime_of(name: str) -> str { std.mime.from_path(name) ?? "application/octet-stream" }
+
+priv fn open_slot(c: Client, name: str, options: UploadOptions, parts: bool) -> Slot
+    needs { http.Client } fails { Error } {
+    if c.key is .None { fail invalid("an upload needs an API key") }
+    let action = if parts { "initiate-multipart" } else { "initiate" }
+    let body = std.json.object()
+    put_text(mut body, "content_type", mime_of(name))
+    put_text(mut body, "file_name", name)
+    let req = http.ClientRequest.post("${c.hosts.rest}/storage/upload/$action?storage_type=fal-cdn-v3")
+        .with_json_body(std.json.ObjectBuilder.finish(move body).encode())
+    if lifecycle(options.expires_s, options.access) is .Some(value) {
+        req = with_header(move req, "x-fal-object-lifecycle", value)?
+    }
+    let res = send(c, move req)?
+    let slot = Slot { upload_url: text(res, "upload_url"), file_url: text(res, "file_url") }
+    if !slot.upload_url.starts_with("https://") || slot.file_url.is_empty() {
+        fail Error.Decode { status: 200, message: "the storage returned no upload address" }
+    }
+    slot
+}
+
+/// Uploads bytes as a file called `name`, whose extension tells models the type, and returns its
+/// URL. Anyone who has the URL can open the file, unless `options` say otherwise.
+pub fn Client.upload_bytes(c: Client, name: str, move data: Vec<u8>, options: UploadOptions) -> str
+    needs { http.Client } fails { Error } {
+    if data.len() > SINGLE_UPLOAD_BYTES { fail invalid("$name is too large to send at once; upload it from a file") }
+    let slot = open_slot(c, name, options, false)?
+    // The address is signed, so the key stays out of this request.
+    let req = http.ClientRequest.put(slot.upload_url).with_bytes_body(move data).with_timeout(UPLOAD_TIMEOUT)
+    let _ = exchange(with_header(move req, "content-type", mime_of(name))?)?
+    slot.file_url
+}
+
+/// Puts `suffix` at the end of the path of a URL, in front of its query.
+priv fn extend_path(url: str, suffix: str) -> str {
+    let at = url.find("?") catch { std.NotFound => return "$url$suffix" }
+    "${url[..at]}$suffix${url[at..]}"
+}
+
+priv fn etag_of(res: http.ClientResponse) -> str {
+    let etag = text(std.json.Value.parse_bytes(res.body) ?? std.json.Value.Null, "etag")
+    if etag.is_empty() { res.headers.get("etag") ?? "" } else { etag }
+}
+
+/// Reads part `i`, counted from 0, of a file of `total` bytes.
+priv fn read_part(fd: std.os.Fd, path: str, i: u64, total: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let start = i * PART_BYTES
+    let want = std.num.min(PART_BYTES, total - start)
+    let chunk = std.bytes.Bytes.with_capacity(want)
+    let got = std.sys.Fs.read_at(fd, start, want, mut chunk) catch { _ => fail unreadable(path) }
+    if got != want { fail invalid("$path changed while it was uploaded") }
+    std.bytes.Bytes.into_vec(move chunk)
+}
+
+/// Sends one part and returns its etag. Sending a part twice does no harm.
+priv fn send_part(url: str, data: Vec<u8>) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let tries: u64 = 1
+    loop {
+        let req = http.ClientRequest.put(url).with_bytes_body(data.clone()).with_timeout(UPLOAD_TIMEOUT)
+        let outcome: Result<http.ClientResponse, Error> = try exchange(req)
+        match move outcome {
+            .Ok(res) => {
+                let etag = etag_of(res)
+                if etag.is_empty() { fail Error.Decode { status: res.status, message: "an uploaded part has no etag" } }
+                return etag
+            },
+            .Err(e) => if tries >= PART_ATTEMPTS || !may_pass(e) { fail e },
+        }
+        std.sys.Clock.sleep(std.time.seconds(tries.to_i64()))
+        tries = tries + 1
+    }
+}
+
+priv fn unreadable(path: str) -> Error { invalid("cannot read $path") }
+
+/// Uploads a local file and returns its URL. Large files go up in parts of 10 MB, four at a
+/// time, and `on_progress` gets the bytes sent so far and the total after each four. See
+/// [[fal.Client.upload_bytes]].
+pub fn Client.upload(c: Client, path: str, options: UploadOptions, on_progress: (u64, u64) -> ()) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let name = std.path.file_name(path) catch { _ => fail invalid("$path names no file") }
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail unreadable(path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail unreadable(path) }
+    if stat.kind == .Dir { fail invalid("$path is a folder") }
+    let total = stat.len
+    if total <= SINGLE_UPLOAD_BYTES {
+        let data = std.sys.Fs.read(path) catch { _ => fail unreadable(path) }
+        let url = c.upload_bytes(name, move data, options)?
+        on_progress(total, total)
+        return url
+    }
+    let slot = open_slot(c, name, options, true)?
+    let count = (total + PART_BYTES - 1) / PART_BYTES
+    let parts: Vec<std.json.Value> = []
+    while parts.len() < count {
+        let first = parts.len()
+        let batch: Vec<http.ClientRequest> = []
+        for i in first..std.num.min(first + PARALLEL_PARTS, count) {
+            batch.push(http.ClientRequest.put(extend_path(slot.upload_url, "/${i + 1}"))
+                .with_bytes_body(read_part(fd, path, i, total)?).with_timeout(UPLOAD_TIMEOUT))
+        }
+        let answers = http.Client.execute_all(batch, PARALLEL_PARTS)
+        for i in 0..batch.len() {
+            let etag = match answers[i] {
+                .Ok(res) => if res.status >= 200 && res.status <= 299 { etag_of(res) } else { "" },
+                .Err(_) => "",
+            }
+            // Whatever went wrong shows again here, or passes.
+            if etag.is_empty() { etag = send_part(batch[i].url, read_part(fd, path, first + i, total)?)? }
+            let part = std.json.object()
+            part.push("partNumber", std.json.Value.from_u64(first + i + 1))
+            put_text(mut part, "etag", etag)
+            parts.push(std.json.ObjectBuilder.finish(move part))
+        }
+        on_progress(std.num.min(parts.len() * PART_BYTES, total), total)
+    }
+    let body = std.json.object()
+    body.push("parts", json_list(parts))
+    let _ = exchange(http.ClientRequest.post(extend_path(slot.upload_url, "/complete"))
+        .with_json_body(std.json.ObjectBuilder.finish(move body).encode()).with_timeout(UPLOAD_TIMEOUT))?
+    slot.file_url
+}

@@ -1,0 +1,65 @@
+namespace fal
+
+@derive(Copy, std.Eq)
+pub enum Priority { Normal, Low }
+
+/// Settings of a single call. The defaults send nothing extra.
+pub struct CallOptions {
+    /// Give up, with `startup_timeout`, when no runner takes the request within this many
+    /// seconds. It does not limit the run itself.
+    pub start_timeout_s: Option<f64> = .None,
+    /// Calls with the same hint go to the same runner when they can.
+    pub runner_hint: Option<str> = .None,
+    /// Keep the files that the model makes for this many seconds.
+    pub expires_s: Option<u64> = .None,
+    /// Who may open those files.
+    pub access: Option<FileAccess> = .None,
+    /// Whether fal stores the input and the output for the request history.
+    pub store_io: Option<bool> = .None,
+    /// Whether another model may take over when this one is down.
+    pub allow_fallback: bool = true,
+    /// Labels for cost reports.
+    pub tags: Vec<Tag> = [],
+}
+
+/// Settings that only the queue has.
+pub struct SubmitOptions {
+    pub call: CallOptions = CallOptions {},
+    pub priority: Priority = .Normal,
+    /// Where fal posts the result. See [[fal.verify_webhook]].
+    pub webhook: Option<str> = .None,
+    /// Refuse the request when this many are already waiting.
+    pub max_queue_length: Option<u64> = .None,
+    /// Whether fal repeats the request after a temporary failure of its runner.
+    pub retry: bool = true,
+}
+
+/// What fal calls the lifecycle of a file, or `.None` when nothing is set.
+priv fn lifecycle(expires_s: Option<u64>, access: Option<FileAccess>) -> Option<str> {
+    if expires_s is .None && access is .None { return .None }
+    let out = std.json.object()
+    if expires_s is .Some(s) { out.push("expiration_duration_seconds", std.json.Value.from_u64(s)) }
+    if access is .Some(a) { out.push("initial_acl", file_access_json(a)) }
+    .Some(std.json.ObjectBuilder.finish(move out).encode())
+}
+
+priv fn with_call_options(move req: http.ClientRequest, o: CallOptions) -> http.ClientRequest fails { Error } {
+    let out = move req
+    if o.start_timeout_s is .Some(s) {
+        if !(s > 0.1) { fail invalid("the start timeout must be longer than 0.1 seconds") }
+        out = with_header(move out, "x-fal-request-start-timeout", "$s")?
+    }
+    if o.runner_hint is .Some(hint) { out = with_header(move out, "x-fal-runner-hint", hint)? }
+    if lifecycle(o.expires_s, o.access) is .Some(value) {
+        out = with_header(move out, "x-fal-object-lifecycle-preference", value)?
+    }
+    if o.store_io is .Some(on) { out = with_header(move out, "x-fal-store-io", if on { "1" } else { "0" })? }
+    if !o.tags.is_empty() { out = with_header(move out, "x-fal-tags", tags_header(o.tags)?)? }
+    if !o.allow_fallback { out = with_header(move out, "x-app-fal-disable-fallback", "true")? }
+    out
+}
+
+priv fn model_request(url: str, input: std.json.Value) -> http.ClientRequest fails { Error } {
+    if !input.is_object() { fail invalid("the input of a model must be a JSON object") }
+    http.ClientRequest.post(url).with_json_body(input.encode()).with_max_response_bytes(MAX_ANSWER_BYTES)
+}

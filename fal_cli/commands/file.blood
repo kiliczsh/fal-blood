@@ -1,0 +1,83 @@
+namespace fal_cli
+
+@derive(cli.Command)
+enum FileCommand {
+    /// Show who may open a file
+    Access(FileArgs),
+    /// Replace who may open a file
+    Set(FileSetArgs),
+    /// Print an address that opens a file for a while, whoever may open it otherwise
+    Sign(FileSignArgs),
+}
+
+@derive(cli.Command)
+struct FileArgs {
+    /// The address of the file on fal
+    @cli.Command(positional: true)
+    url: str
+}
+
+@derive(cli.Value, Copy)
+enum AccessValue { Allow, Forbid, Hide }
+
+fn AccessValue.access(a: AccessValue) -> fal.Access {
+    match a {
+        .Allow => .Allow,
+        .Forbid => .Forbid,
+        .Hide => .Hide,
+    }
+}
+
+@derive(cli.Command)
+struct FileSetArgs {
+    /// The address of the file on fal
+    @cli.Command(positional: true)
+    url: str
+    /// What everyone without a rule may do; hide acts as if there were no file
+    everyone: AccessValue
+    /// A fal user who may open the file, by nickname or id; repeatable
+    @cli.Command(value_name: "USER")
+    allow: Vec<str>
+    /// A fal user who may not; repeatable
+    @cli.Command(value_name: "USER")
+    forbid: Vec<str>
+}
+
+@derive(cli.Command)
+struct FileSignArgs {
+    /// The address of the file on fal
+    @cli.Command(positional: true)
+    url: str
+    /// How long the signed address works, up to seven days
+    @cli.Command(value_name: "SECONDS")
+    expires: u64 = 3600
+}
+
+fn show_access(a: fal.FileAccess) needs { std.sys.Stdio } fails { fal.Error } {
+    say("everyone\t${a.default.to_text()}")?
+    for r in a.rules { say("${r.user}\t${r.access.to_text()}")? }
+}
+
+fn file(a: FileCommand) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { fal.Error } {
+    match a {
+        .Access(x) => show_access(connect()?.file_access(x.url)?)?,
+        .Set(x) => {
+            let rules: Vec<fal.AccessRule> = []
+            for user in x.allow { rules.push(fal.AccessRule { user: user.clone(), access: .Allow }) }
+            for user in x.forbid {
+                if x.allow.contains(user) { fail bad_input("$user is both allowed and forbidden") }
+                rules.push(fal.AccessRule { user: user.clone(), access: .Forbid })
+            }
+            let wanted = rules.len()
+            let now = connect()?.set_file_access(x.url, fal.FileAccess { default: x.everyone.access(), rules })?
+            show_access(now)?
+            if now.rules.len() < wanted {
+                note("fal dropped rules for users it does not know")
+                return EXIT_FAILED
+            }
+        },
+        .Sign(x) => say(connect()?.sign_file(x.url, x.expires)?)?,
+    }
+    EXIT_OK
+}
