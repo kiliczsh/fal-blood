@@ -6,16 +6,35 @@ It covers fal's hosted models. To deploy a model of your own, use fal's own comm
 
 ## Install
 
-There is no release yet, so build it. With [Blood](https://blood-lang.org) on macOS or Linux:
+On macOS 15 or newer, or Linux with glibc 2.34 or newer (such as Ubuntu 22.04 or Debian 12):
+
+```bash
+mkdir -p ~/.local/bin && curl -fsSL "https://github.com/kiliczsh/fal-blood/releases/latest/download/fal-$(uname -sm | sed 's/Darwin/macos/; s/Linux/linux/; s/x86_64/x64/; s/aarch64/arm64/; s/ /-/').tar.gz" | tar -xz -C ~/.local/bin
+```
+
+This puts `fal`, and `falb` as a second name for it, into `~/.local/bin`, which has to be on your `PATH`. It replaces any `fal` that is already there. Run it again to update. The files and their checksums are also on the [releases page](https://github.com/kiliczsh/fal-blood/releases).
+
+fal's Python package also installs a command called `fal`. If you use both, keep this one only as `falb`:
+
+```bash
+mv ~/.local/bin/fal ~/.local/bin/falb
+```
+
+To use the SDK in your own Blood program, see [Adding the SDK](docs/sdk.md#adding-the-sdk).
+
+<details>
+<summary>Build it yourself</summary>
+
+With [Blood](https://blood-lang.org) installed:
 
 ```bash
 git clone https://github.com/kiliczsh/fal-blood.git
 cd fal-blood
 blood build fal_cli.main --release -o build/fal
-mkdir -p ~/.local/bin && cp build/fal ~/.local/bin/fal
+cp build/fal ~/.local/bin/fal
 ```
 
-`~/.local/bin` has to be on your `PATH`. fal's Python package also installs a command called `fal`. If you use both, copy this one as `falb`; it works the same under any name.
+</details>
 
 ## Quick start
 

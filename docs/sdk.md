@@ -29,7 +29,7 @@ Package {
     deps: [
         Dep {
             name: "fal"
-            source: .Git { url: "https://github.com/kiliczsh/fal-blood.git", branch: "main", path: "fal" }
+            source: .Git { url: "https://github.com/kiliczsh/fal-blood.git", tag: "v0.1.0", path: "fal" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -45,7 +45,7 @@ Package {
 }
 ```
 
-Then run `blood pkg lock`, which pins the exact commit.
+Then run `blood pkg lock`.
 
 ## Setting up
 
