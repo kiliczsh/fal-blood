@@ -166,3 +166,13 @@ Tests use a stub HTTP client. They need no key and never call the network.
 **Tried against fal itself, without a key:** `models`, `model`, `types` for 41 models, error answers, the webhook keys and a download. **Tried with a real key:** every command, among them `run` with `--direct` and `--stream`, cancelling a queued request, a private upload in one piece and one of 95 MB in parts, a file that expired after a minute, `realtime` with MessagePack, with JSON and with `--duplex`, and a download that went on from a partial file. **Tried only against a mock or a stub:** `live` (a real token and a real WebRTC connection, but to a stand-in for the model), `delete`, tag reports (this account has none), the SDK's `watch`, and receiving webhooks.
 
 fal's reference does not describe the upload flow. `fal/storage.blood` follows fal's [JavaScript client](https://github.com/fal-ai/fal-js/blob/main/libs/client/src/storage.ts), so it may change without notice.
+
+### Continuous integration and releases
+
+GitHub Actions checks, tests and lints every push to `main` and every pull request on Linux. To release, set the same version in `fal_cli/command.blood` and the `package.blood` files, then push a tag such as `v0.1.0`: the Release workflow builds `fal` for macOS and Linux (arm64 and x64), runs each file with one free call, and drafts a release with their SHA-256 sums. Read the draft and publish it. Starting the workflow by hand builds the same files and releases nothing.
+
+The workflows install the Blood version named in `.github/actions/blood/action.yml`, which must be the one in `workspace.blood`. `THIRD_PARTY_LICENSES.txt` covers the libraries inside the command; update it when they change.
+
+## License
+
+[MIT](LICENSE). This project is not made by fal.
