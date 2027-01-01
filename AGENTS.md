@@ -5,3 +5,4 @@ Run `blood check` and `blood test` after edits (both auto-sync disk), and `blood
 Tests use `http.Client.Stub`; they never call the network. `fal run`, `fal submit`, `fal realtime`, `fal live` and `examples.main` cost money, so do not start one without asking.
 Never repeat a call that starts work, and send the key only to the addresses in `fal.Hosts`.
 fal's contract: https://fal.ai/docs/llms.txt and https://fal.ai/docs/api-reference/inference-api/openapi/queue.json. Uploads follow fal's JavaScript client, because the reference leaves them out.
+Keep `docs/` in step with the code. `docs/development.md` has the layout, the rules, and how fal behaves.
